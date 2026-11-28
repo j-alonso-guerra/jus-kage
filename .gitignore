@@ -1,0 +1,32 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Secretos: nunca se versionan.
+.env
+.env.*
+!.env.example
+
+# Ajustes de esta máquina (perfil por defecto).
+kage.local.yaml
+
+# Los perfiles de empresa se quedan en la máquina de esa empresa: no viajan con este
+# repo. Solo se versionan el perfil personal y la plantilla.
+/profiles/*
+!/profiles/personal/
+!/profiles/_template/
+
+# Estado local de cada perfil: sesiones, registro de trabajos y directorio de trabajo.
+profiles/*/state/
+
+# Obsidian guarda su configuración dentro de cada vault de memoria.
+.obsidian/
+
+# Resultados que generan las evaluaciones.
+profiles/*/evals/**/resultado-*.md

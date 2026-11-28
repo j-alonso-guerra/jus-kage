@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kage"
+version = "0.1.0"
+description = "Kage (影): agente personal sobre el Claude Agent SDK, con un núcleo propio y un perfil por empresa"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    # 0.2.177: on_failure="block" en hooks. 0.2.158: verbatim_prompts.
+    "claude-agent-sdk>=0.2.177",
+    "pydantic>=2.6",
+    "pyyaml>=6.0",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+kage = "interfaces.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["core", "core.*", "interfaces", "interfaces.*", "evals", "evals.*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: llama al modelo de verdad (gasta tokens); se salta salvo con KAGE_INTEGRATION=1",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ANN001", "ANN201", "ANN202", "ANN204", "ANN205", "ANN206"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ANN"]

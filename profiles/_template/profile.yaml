@@ -1,0 +1,68 @@
+# Plantilla de perfil. Para crear uno:
+#   cp -R profiles/_template profiles/<nombre>   (minúsculas, sin espacios)
+#   y cambia `name` para que coincida con la carpeta.
+# Las carpetas que empiezan con `_` no se cargan como perfil.
+
+name: COMPLETAR
+description: COMPLETAR una o dos líneas sobre para qué sirve este perfil
+
+# Modelo por defecto: un alias (opus, sonnet, haiku) o un id completo.
+model: claude-opus-5-5
+# effort: high            # low | medium | high | xhigh | max (opcional)
+
+# Tope por trabajo.
+limits:
+  max_turns: 40
+  max_budget_usd: 3.0
+
+# Rutas relativas a esta carpeta.
+rules: rules.md
+memory: memory
+
+# Archivos de contexto que se añaden al mensaje de sistema (opcional).
+context: []
+
+# Directorios que el agente puede leer.
+read_dirs: []
+
+github:
+  org: null               # organización por defecto
+  default_repo: null      # dueño/repo que se asume en «el PR 123»
+
+repos: []
+#  - name: mi-servicio
+#    github: mi-org/mi-servicio
+#    path: /ruta/al/clon
+#    description: qué hace
+
+# Servidores MCP. Los secretos se escriben como ${VARIABLE} y se definen en .env.
+mcp_servers: {}
+#  tareas:
+#    type: http                      # http | sse | stdio
+#    url: https://ejemplo.com/mcp
+#    headers:
+#      Authorization: Bearer ${TAREAS_TOKEN}
+#    description: Tablero de tareas del equipo.
+#    tags: [tareas]                  # las skills piden servidores por etiqueta
+#    default: true                   # se conecta en el chat libre
+#    allow: [get_*, list_*, search_*]   # nivel libre (solo lectura)
+#    deny: [delete_*]                   # nivel nunca
+#                                       # lo demás pide aprobación
+#  local:
+#    type: stdio
+#    command: npx
+#    args: ["-y", "@ejemplo/servidor-mcp"]
+#    env:
+#      API_KEY: ${EJEMPLO_API_KEY}
+
+permissions:
+  tools: [Read, Grep, Glob, Bash, ToolSearch]
+  allow: []               # reglas extra de nivel libre (sintaxis del motor)
+  deny: []                # reglas extra de nivel nunca
+  deny_bash: []           # regex sobre comandos de Bash que nunca se ejecutan
+
+# Lo que este perfil cambia de una skill (opcional).
+skills: {}
+#  revisar-pr:
+#    model: claude-opus-5-5
+#    mcp: [tareas]

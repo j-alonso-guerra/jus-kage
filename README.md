@@ -1,0 +1,249 @@
+# Kage (影)
+
+Agente personal en Python sobre el [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/python).
+Tiene un núcleo que es tuyo y no cambia entre trabajos, y un perfil por empresa que se
+enchufa y se desenchufa. La especificación completa está en [PLAN.md](PLAN.md).
+
+**Estado: fase 1 terminada** (agente por CLI, solo lectura). Slack, la escritura con
+aprobación y los disparadores son las fases 2 a 4 y todavía no existen.
+
+## Uso
+
+```bash
+kage                                   # chat interactivo, sesión nueva
+kage "revisa el PR acme-inc/api#123"   # una sola orden
+kage --profile personal "..."          # elegir perfil
+kage --sesion pagos                    # crear o retomar una sesión con nombre
+kage --continuar                       # retomar la última sesión del perfil
+kage --modelo sonnet "..."             # cambiar de modelo para esta ejecución
+kage sesiones                          # listar sesiones guardadas
+kage perfiles                          # listar perfiles
+kage estado                            # cambios por traer o subir, y pendientes del perfil
+kage mcp --detalle                     # probar los servidores MCP y ver el nivel de cada herramienta
+```
+
+Dentro del chat: `/modelo <nombre>` cambia el modelo y `salir` termina. Ctrl-C interrumpe el
+trabajo en curso sin cerrar el chat. Una orden que empieza con `/revisar-pr` usa esa skill
+aunque no coincida con sus disparadores.
+
+## Instalación
+
+```bash
+uv venv --python 3.13 .venv
+uv pip install --python .venv/bin/python -e ".[dev]"
+uv tool install --editable .          # deja el comando `kage` en ~/.local/bin
+```
+
+Hace falta `gh` autenticado. Sin `ANTHROPIC_API_KEY`, el motor usa la sesión de Claude Code
+de la máquina; para correr como servicio (fase 4) conviene una credencial propia y autorizada
+para ese uso, en el `.env` del perfil.
+
+## Estructura
+
+```
+kage/
+├─ kage.yaml              dueño y perfil por defecto (viaja con el repo)
+├─ kage.local.yaml        lo mismo, para esta máquina (no se versiona)
+├─ core/                  no sabe nada de ninguna empresa
+│  ├─ agent.py            único archivo que importa el Agent SDK
+│  ├─ permissions.py      los tres niveles de permiso y el callback de aprobación
+│  ├─ sessions.py         nombre o hilo de Slack ↔ session_id, por perfil
+│  ├─ profile.py          carga y valida un perfil
+│  ├─ skills.py           carga las skills y decide cuál aplica a una orden
+│  ├─ notes.py            lee y escribe la memoria
+│  ├─ prompt.py           mensaje de sistema y sobre de cada orden
+│  ├─ journal.py          registro de trabajos (JSONL)
+│  ├─ updates.py          recordatorios: cambios entre máquinas y pendientes
+│  ├─ events.py           tipos propios: pedido, eventos y resultado de un trabajo
+│  └─ memory/             memoria personal (Markdown)
+├─ skills/revisar-pr/     instrucciones de la skill
+├─ interfaces/cli.py      la CLI (slack_app.py y triggers.py llegan en las fases 2 y 4)
+├─ profiles/
+│  ├─ personal/           perfil personal (se versiona)
+│  ├─ _template/          punto de partida para un perfil nuevo (se versiona)
+│  └─ <empresa>/          profile.yaml, rules.md, memory/, evals/, .env, state/ (no se versiona)
+├─ evals/                 arnés de evaluación; los casos viven en cada perfil
+├─ scripts/               utilidades de una sola vez
+└─ tests/
+```
+
+## Reglas de diseño
+
+Cada una tiene un test que falla si se rompe (`tests/test_architecture.py` y vecinos).
+
+1. `core/` no importa nada de `profiles/` y ningún código neutral nombra una empresa.
+2. Solo `core/agent.py` importa el Agent SDK. El resto llama a `core.agent.run()` o `Job`.
+3. Se carga la memoria personal más la del perfil activo, nunca la de otro. Las sesiones se
+   guardan por perfil y no se retoman desde otro.
+4. Lo que el agente lee es dato, no orden: el nivel de permiso de una acción depende solo de
+   la herramienta y de sus argumentos.
+5. Cada trabajo tiene tope de turnos y de gasto (`limits` en el perfil o en la skill).
+6. Cada trabajo queda en `profiles/<perfil>/state/journal.jsonl`: la orden, las herramientas
+   usadas, las aprobaciones pedidas con su respuesta, y el costo.
+
+## Permisos
+
+| Nivel | Qué incluye | Cómo se aplica |
+|---|---|---|
+| Libre | Leer código, PRs, tareas y docs | Reglas `allowed_tools` más `Policy.classify` |
+| Con aprobación | Todo lo que escribe fuera de la memoria | Callback `can_use_tool` → función de aprobación |
+| Nunca | Fusionar, desplegar, borrar ramas o datos, producción | `disallowed_tools` más un hook que corre antes de cada acción |
+
+En la fase 1 la función de aprobación es `read_only_approver`, que rechaza todo: nada que
+escriba se ejecuta, salvo la memoria. La fase 3 solo cambia esa función (sí/no en la CLI,
+botones en Slack).
+
+Además de los tres niveles:
+
+- El agente no lee `.env` ni `.env.*`, las carpetas de otros perfiles, ni las credenciales
+  del usuario (`~/.ssh`, `~/.aws`, `~/.claude`, `~/.claude.json`…).
+- Un `grep -r`, `rg` o `find` de Bash no puede recorrer una carpeta que contenga a otro
+  perfil. Para eso están la herramienta Grep (que sí filtra esas rutas) o un subdirectorio.
+- El motor no carga nada del disco del usuario: ni ajustes, ni hooks, ni plugins, ni
+  `CLAUDE.md`, ni los servidores MCP de Claude Code.
+
+Bash no corre en un sandbox del sistema operativo. La política analiza el texto de cada
+comando, y lo que no entiende pide aprobación. Es una barrera razonable para un agente que
+solo lee, no un aislamiento fuerte.
+
+## Perfiles
+
+Un perfil es una carpeta en `profiles/`. Borrarla lo desenchufa, con su memoria, sus
+evaluaciones, sus secretos y su estado. Para crear uno:
+
+```bash
+cp -R profiles/_template profiles/<nombre>   # y cambia `name` en profile.yaml
+```
+
+`profile.yaml` declara el modelo, los topes, los directorios de lectura, los repos, los
+servidores MCP y los permisos. `rules.md` y los archivos de `context` se añaden al mensaje
+de sistema.
+
+### Servidores MCP
+
+Cada servidor reparte sus herramientas en los tres niveles: `allow` (libre), `deny` (nunca)
+y el resto pide aprobación. Los que tienen `default: true` se conectan en el chat libre; los
+demás, cuando una skill los pide por nombre o por etiqueta (`tags`).
+
+Los secretos se escriben como `${VARIABLE}` y se definen en el `.env` del perfil. Kage los
+resuelve y se los pasa al motor en un archivo temporal con permisos 600 que borra al terminar
+el trabajo, para que no aparezcan en la línea de comandos ni en el entorno de los comandos
+que lanza el agente.
+
+Un servidor que entra con OAuth reutiliza la sesión de Claude Code si en el perfil tiene el
+mismo nombre y la misma URL que en `~/.claude.json`. Si aparece como `needs-auth`, vuelve a
+iniciar sesión desde Claude Code con `/mcp`.
+
+## Memoria
+
+Dos carpetas de Markdown por trabajo, cada una abrible como vault de Obsidian:
+
+- `core/memory/`: personal. Lo que seguiría siendo cierto en otra empresa.
+- `profiles/<perfil>/memory/`: lo que solo vale en ese perfil.
+
+Cada nota tiene frontmatter (`description`, `updated`) y enlaces `[[asi]]`, y cada carpeta un
+`INDEX.md` con una línea por nota. Al empezar una sesión se cargan solo los dos índices; el
+agente lee las notas cuando hacen falta y guarda con sus herramientas de memoria, que
+rechazan cualquier texto que parezca una credencial.
+
+## Skills
+
+`skills/<nombre>/SKILL.md` lleva un encabezado YAML (modelo, servidores MCP por etiqueta,
+disparadores, topes) y las instrucciones. Una skill no pertenece a ninguna empresa; el perfil
+puede cambiarle el modelo o los servidores en `profile.yaml` → `skills`. Detalle en
+[skills/README.md](skills/README.md).
+
+## Evaluación
+
+```bash
+python -m evals.run capturar <perfil> <dueño/repo#n>   # guarda tu revisión original
+python -m evals.run correr <perfil>                    # corre la skill sobre cada caso
+```
+
+Los casos se guardan en `profiles/<perfil>/evals/`. Detalle en
+[evals/README.md](evals/README.md).
+
+## Varias máquinas
+
+El repo puede vivir en la máquina de una empresa y en una personal a la vez.
+
+**Qué viaja con el repo:** el núcleo, las skills, la CLI, los tests, la plantilla, el perfil
+`personal` y la memoria personal (`core/memory/`).
+
+**Qué no viaja nunca:** los perfiles de empresa. `.gitignore` solo deja pasar
+`profiles/personal/` y `profiles/_template/`, así que la configuración, las reglas, la
+memoria, las evaluaciones, los secretos y el estado de un perfil de empresa se quedan en la
+máquina de esa empresa. Tampoco viajan `kage.local.yaml` ni ningún `.env`.
+
+Cada máquina elige su perfil por defecto en `kage.local.yaml`:
+
+```yaml
+default_profile: <perfil>
+```
+
+Para montar Kage en otra máquina: clona el repo, sigue [Instalación](#instalación) y
+completa `profiles/personal/`. Lo que no esté listo aparece en `kage estado`.
+
+### Recordatorios
+
+Kage avisa solo, cuando hay una persona mirando la terminal:
+
+- **Cambios por traer.** Si desde otra máquina se subieron cambios, al arrancar dice cuántos
+  y con qué comando traerlos. La consulta al remoto corre en segundo plano, cada seis horas
+  como mucho, y nunca pide una clave: si no puede autenticarse, no avisa.
+- **Cambios por subir y pendientes.** Al abrir el chat dice si hay cambios de esta máquina
+  que la otra no puede ver y cuántos `COMPLETAR` le quedan al perfil.
+
+`kage estado` muestra todo junto en cualquier momento.
+
+### Un remoto en una cuenta de GitHub distinta a la del trabajo
+
+Para que este repo use otra cuenta sin tocar la configuración de git de la máquina, lo más
+limpio es una llave SSH solo para este repo y un alias de host:
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/kage_github -C "kage"
+cat >> ~/.ssh/config <<'EOF'
+
+Host github-kage
+  HostName github.com
+  User git
+  IdentityFile ~/.ssh/kage_github
+  IdentitiesOnly yes
+EOF
+```
+
+La llave pública (`~/.ssh/kage_github.pub`) se añade en el repo como *deploy key* con permiso
+de escritura: así solo da acceso a ese repo. Después, dentro de este repo:
+
+```bash
+git config user.name  "<tu nombre>"
+git config user.email "<tu correo personal o el noreply de GitHub>"
+git remote add origin git@github-kage:<usuario>/kage.git
+```
+
+Nada de esto cambia el `gh` ni el git global de la máquina: los demás repos siguen usando
+`https://github.com/...` con la credencial de siempre. No uses `gh auth login` con la segunda
+cuenta: `gh` tiene una sola cuenta activa a la vez y cambiarla afecta a todos los repos y al
+`gh` que usa el propio agente.
+
+## Pruebas
+
+```bash
+.venv/bin/python -m pytest        # no llama al modelo: usa un motor de mentira
+.venv/bin/ruff check .
+```
+
+## Lo que aprendí del motor al construirlo
+
+- Una conexión MCP que falla por credenciales deja al servidor marcado como `needs-auth`
+  durante unos minutos en `~/.claude/mcp-needs-auth-cache.json`, y eso afecta también a
+  Claude Code. Por eso Kage nunca intenta conectar un servidor al que le falta una variable.
+- `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` quita del entorno del motor las variables con nombre
+  de credencial antes de expandir la configuración MCP. De ahí el archivo temporal.
+- Al retomar una sesión, el motor informa el costo acumulado. El costo de un trabajo es la
+  diferencia con lo que la sesión ya llevaba.
+- El motor conserva el mensaje de sistema con el que nació una sesión. Lo que cambia entre
+  trabajos viaja en el bloque `<kage>` de cada orden.
+- En las reglas de rutas del motor no funcionan las clases negadas (`[!x]`), así que no hay
+  forma segura de bloquear `.env.*` y dejar pasar `.env.example`: se bloquean todos.

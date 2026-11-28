@@ -1,0 +1,36 @@
+# Perfil personal: el día a día y los proyectos propios. No pertenece a ninguna empresa.
+
+name: personal
+description: >-
+  Día a día y proyectos propios de Junior.
+
+model: claude-opus-5-5
+
+limits:
+  max_turns: 40
+  max_budget_usd: 3.0
+
+rules: rules.md
+memory: memory
+
+# COMPLETAR en cada máquina: carpetas de proyectos propios que el agente puede leer.
+# Las carpetas de otros perfiles quedan fuera aunque estén debajo.
+read_dirs: []
+
+github:
+  # COMPLETAR: tu usuario u organización personal de GitHub, y el repo por defecto.
+  org: null
+  default_repo: null
+
+repos:
+  # Ruta relativa a esta carpeta: funciona igual en cualquier máquina.
+  - { name: kage, path: ../.., description: "este agente" }
+
+# COMPLETAR: servidores MCP personales (calendario, notas, tareas…), con el mismo
+# formato que profiles/_template/profile.yaml.
+mcp_servers: {}
+
+permissions:
+  tools: [Read, Grep, Glob, Bash, ToolSearch, WebSearch]
+  # Buscar en la web es de nivel libre en este perfil.
+  allow: [WebSearch]

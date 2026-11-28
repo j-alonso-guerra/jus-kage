@@ -1,0 +1,10 @@
+# Configuración global de Kage. No depende de ningún perfil ni lleva secretos.
+# Este archivo viaja con el repo. Lo propio de cada máquina va en `kage.local.yaml`
+# (mismas claves, no se versiona).
+
+# Cómo te llama el agente.
+owner: Junior
+
+# Perfil que se usa cuando no pasas --profile. Cada máquina puede cambiarlo en
+# kage.local.yaml o con $KAGE_PROFILE.
+default_profile: personal
