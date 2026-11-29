@@ -1,8 +1,8 @@
-# Manifiesto de la app de Slack de Kage (fase 2).
+# Manifiesto de la app de Slack de Kage.
 #
 # App nueva:      https://api.slack.com/apps → Create New App → From a manifest → pega esto.
 # App existente:  en la app → App Manifest, y compara: hacen falta Socket Mode, los tres
-#                 permisos del bot, los dos eventos y la pestaña de mensajes.
+#                 permisos del bot, los dos eventos, la pestaña de mensajes e Interactivity.
 display_information:
   name: Kage
   description: Agente personal
@@ -26,6 +26,9 @@ settings:
     bot_events:
       - app_mention
       - message.im
+  # Sin esto, los botones Aprobar y Rechazar no responden. Con Socket Mode no pide URL.
+  interactivity:
+    is_enabled: true
   socket_mode_enabled: true
   org_deploy_enabled: false
   token_rotation_enabled: false

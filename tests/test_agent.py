@@ -12,7 +12,12 @@ from core.agent import Job, build_options, plan_job, run
 from core.events import JobRequest, JobResult, Notice, TextBlock, TextDelta, ToolCall, ToolOutcome
 from core.journal import Journal
 from core.notes import MemoryStore
-from core.permissions import PermissionGate, read_only_approver
+from core.permissions import (
+    ApprovalRequest,
+    ApprovalResponse,
+    PermissionGate,
+    read_only_approver,
+)
 from core.sessions import SessionStore
 from core.skills import load_skills
 
@@ -95,14 +100,20 @@ def test_system_prompt_has_rules_and_only_the_two_memories(acme, globex, layout,
     assert "Flujo de pagos de Acme" not in other.system_prompt
 
 
-def test_read_only_and_approval_wording(acme, layout, settings) -> None:
+def test_each_order_says_whether_someone_can_approve(acme, layout, settings) -> None:
+    """Una sesión se usa con y sin nadie delante: lo dice cada orden, no la sesión."""
+
+    async def someone(request):
+        raise AssertionError("no se llama al planificar")
+
     memory = memory_of(acme, layout)
-    read_only = plan_job(make_request(acme, layout, settings), memory=memory).system_prompt
-    with_approval = plan_job(
-        make_request(acme, layout, settings, read_only=False), memory=memory
-    ).system_prompt
-    assert "todavía no hay forma de aprobar" in read_only
-    assert "todavía no hay forma de aprobar" not in with_approval
+    alone = plan_job(make_request(acme, layout, settings), memory=memory)
+    watched = plan_job(make_request(acme, layout, settings, approver=someone), memory=memory)
+    assert alone.system_prompt == watched.system_prompt
+    assert "dice si en ese trabajo hay quien apruebe" in alone.system_prompt
+    assert "Aprobaciones: no disponibles" in alone.user_message.split("</kage>")[0]
+    assert "Aprobaciones: disponibles" in watched.user_message.split("</kage>")[0]
+    assert "se le muestra a Ana" in watched.user_message
 
 
 # --------------------------------------------------------------------------- opciones
@@ -200,6 +211,40 @@ async def test_engine_callbacks_enforce_the_policy(acme, layout, settings) -> No
     assert allowed.behavior == "allow"
     events = [event["event"] for event in Journal(acme.state_dir, acme.name).read()]
     assert events == ["tool_blocked", "approval_requested", "approval_answered"]
+
+
+async def test_an_approved_action_runs_and_a_rejected_one_does_not(
+    acme, layout, settings, engine
+) -> None:
+    seen = []
+
+    async def approver(request: ApprovalRequest) -> ApprovalResponse:
+        seen.append(request)
+        return ApprovalResponse("--approve" not in request.action, "", "ana")
+
+    comment = fakes.asks("Bash", {"command": "gh pr comment 7 -R acme-inc/api --body 'ok'"})
+    approve = fakes.asks("Bash", {"command": "gh pr review 7 --approve"})
+    merge = fakes.asks("Bash", {"command": "gh pr merge 7"})
+    read = fakes.asks("Bash", {"command": "gh api repos/acme-inc/api/pulls/7"})
+    engine.scripts.append([fakes.init(), comment, approve, merge, read, fakes.done("Listo")])
+    job = Job(make_request(acme, layout, settings, approver=approver), "s")
+    await collect(job)
+
+    assert comment.result.behavior == "allow"
+    assert approve.result.behavior == "deny" and "rechazó" in approve.result.message
+    assert merge.result.behavior == "deny" and "prohibida" in merge.result.message
+    assert read.result.behavior == "allow"
+    # Solo lo que escribe llega a la persona, y le llega la acción exacta.
+    assert [request.action for request in seen] == [
+        comment.input["command"],
+        "gh pr review 7 --approve",
+    ]
+    journal = Journal(acme.state_dir, acme.name).read()
+    assert journal[0]["can_approve"] is True
+    answers = [
+        (e["approved"], e["responder"]) for e in journal if e["event"] == "approval_answered"
+    ]
+    assert answers == [(True, "ana"), (False, "ana")]
 
 
 def test_long_system_prompts_go_through_a_file(acme, layout, settings, monkeypatch) -> None:

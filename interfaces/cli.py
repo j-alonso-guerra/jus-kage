@@ -13,6 +13,10 @@
     kage slack [--probar]             atender Slack (o solo comprobar la configuración)
 
 Dentro del chat: `/modelo <nombre>` cambia el modelo y `salir` termina.
+
+Cuando una acción escribe fuera de la memoria (comentar un PR, crear una tarea…), la CLI
+muestra la acción exacta y espera un sí o un no. Sin una terminal delante (una tubería, un
+cron) no hay a quién preguntar y esas acciones se rechazan.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ import logging
 import os
 import signal
 import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TextIO
 
@@ -48,7 +53,15 @@ from core.events import (
     ToolCall,
     ToolOutcome,
 )
-from core.permissions import Level
+from core.permissions import (
+    ApprovalRequest,
+    ApprovalResponse,
+    Approver,
+    Level,
+    approval_reason,
+    approval_text,
+    read_only_approver,
+)
 from core.profile import LoadedProfile, ProfileError, list_profiles, load_profile
 from core.sessions import SessionError, SessionStore, auto_key, name_key
 from core.skills import Skill, SkillError, load_skills, route
@@ -129,6 +142,23 @@ class Renderer:
         self._break_line()
         print(self.style.warn(f"! {text}"), file=self.err, flush=True)
 
+    def approval(self, request: ApprovalRequest) -> None:
+        """Muestra la acción exacta que espera un sí o un no y deja el cursor en la pregunta."""
+        self._break_line()
+        bar = self.style.warn("│")
+        reason = self.style.dim(f" · {approval_reason(request)}")
+        header = self.style.warn("┌ Kage pide aprobación") + reason
+        print(header, file=self.err)
+        for line in approval_text(request).split("\n"):
+            print(f"{bar} {line}", file=self.err)
+        self.err.write(self.style.warn("└ ¿Ejecutar? [s/N] "))
+        self.err.flush()
+        self._line_open = True
+
+    def approval_answered(self) -> None:
+        """La persona ya pulsó Intro: la línea de la pregunta quedó cerrada."""
+        self._line_open = False
+
     def handle(self, event: Event) -> None:
         if isinstance(event, TextDelta):
             self.out.write(event.text)
@@ -172,6 +202,87 @@ class Renderer:
             self.warn("el modelo declinó responder")
         elif not result.ok:
             print(self.style.error(f"error: {result.error}"), file=self.err, flush=True)
+
+
+_YES = frozenset({"s", "si", "sí", "y", "yes"})
+_NO = frozenset({"", "n", "no"})
+_INTERRUPTED = "El usuario interrumpió el trabajo antes de responder."
+
+
+def _can_ask() -> bool:
+    """Si hay una persona en la terminal que pueda responder a una aprobación."""
+    return sys.stdin.isatty() and sys.stderr.isatty()
+
+
+async def _read_line() -> str:
+    """Lee una línea de la terminal sin detener el bucle de eventos.
+
+    Antes descarta lo que ya estuviera tecleado: una respuesta escrita antes de ver la
+    pregunta no es una aprobación.
+    """
+    loop = asyncio.get_running_loop()
+    descriptor = sys.stdin.fileno()
+    with contextlib.suppress(Exception):
+        import termios
+
+        termios.tcflush(descriptor, termios.TCIFLUSH)
+    answer: asyncio.Future[str] = loop.create_future()
+
+    def ready() -> None:
+        if not answer.done():
+            answer.set_result(sys.stdin.readline())
+
+    loop.add_reader(descriptor, ready)
+    try:
+        return await answer
+    finally:
+        loop.remove_reader(descriptor)
+
+
+class TerminalApprover:
+    """Aprobación en la terminal: muestra la acción exacta y espera un sí o un no.
+
+    Cualquier respuesta que no sea un sí es un no. Si la persona escribe otra cosa, eso
+    le llega al agente como el motivo del rechazo.
+    """
+
+    def __init__(
+        self, renderer: Renderer, read_line: Callable[[], Awaitable[str]] | None = None
+    ) -> None:
+        self._renderer = renderer
+        self._read_line = read_line or _read_line
+        self._turn = asyncio.Lock()  # el motor puede preguntar por dos acciones a la vez
+        self._reading: asyncio.Future[str] | None = None
+        self._stopped = False
+
+    def stop(self) -> None:
+        """El trabajo se interrumpió: lo pendiente y lo que venga se rechaza sin preguntar."""
+        self._stopped = True
+        if self._reading is not None:
+            self._reading.cancel()
+
+    async def __call__(self, request: ApprovalRequest) -> ApprovalResponse:
+        async with self._turn:
+            if self._stopped:
+                return ApprovalResponse(False, _INTERRUPTED, "terminal")
+            self._renderer.approval(request)
+            self._reading = asyncio.ensure_future(self._read_line())
+            try:
+                answer = (await self._reading).strip()
+            except asyncio.CancelledError:
+                if not self._stopped:
+                    raise  # la retiró el motor, no la persona
+                return ApprovalResponse(False, _INTERRUPTED, "terminal")
+            finally:
+                self._reading = None
+            self._renderer.approval_answered()
+        if answer.lower() in _YES:
+            return ApprovalResponse(True, "", "terminal")
+        if answer.lower() in _NO:
+            return ApprovalResponse(False, "", "terminal")
+        return ApprovalResponse(
+            False, f"El usuario rechazó la acción y respondió: «{answer}»", "terminal"
+        )
 
 
 @dataclass
@@ -223,6 +334,8 @@ def _session_key(args: argparse.Namespace, sessions: SessionStore, prefix: str) 
 
 async def _run_job(ctx: _Context, prompt: str, session_key: str, model: str | None) -> JobResult:
     skill, text = route(prompt, ctx.skills)
+    renderer = ctx.renderer
+    approver: Approver = TerminalApprover(renderer) if _can_ask() else read_only_approver
     request = JobRequest(
         prompt=text,
         profile=ctx.profile,
@@ -231,9 +344,9 @@ async def _run_job(ctx: _Context, prompt: str, session_key: str, model: str | No
         interface="cli",
         skill=skill,
         model=model,
+        approver=approver,
     )
     job = Job(request, session_key)
-    renderer = ctx.renderer
     if skill is not None:
         renderer.info(f"skill: {skill.name} · modelo: {job.plan.model}")
 
@@ -246,6 +359,8 @@ async def _run_job(ctx: _Context, prompt: str, session_key: str, model: str | No
         presses += 1
         if presses == 1:
             renderer.warn("interrumpiendo… (Ctrl-C otra vez para salir ya)")
+            if isinstance(approver, TerminalApprover):
+                approver.stop()
             loop.create_task(job.interrupt())
         elif task is not None:
             task.cancel()
@@ -503,8 +618,9 @@ def _slack(ctx: _Context, check_only: bool) -> int:
                 return 1
             print(
                 "\nLo que no se puede comprobar desde aquí: que la app esté suscrita a los "
-                "eventos `app_mention` y `message.im`, y que App Home permita mensajes "
-                "directos.\nPruébalo con `kage slack` y un mensaje directo al bot."
+                "eventos `app_mention` y `message.im`, que App Home permita mensajes directos "
+                "y que Interactivity esté activado (sin él, los botones de aprobación no "
+                "responden).\nPruébalo con `kage slack` y un mensaje directo al bot."
             )
             return 0
         logging.basicConfig(

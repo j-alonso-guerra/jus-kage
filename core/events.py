@@ -27,9 +27,15 @@ class JobRequest:
     interface: str = "cli"
     skill: Skill | None = None
     model: str | None = None
+    # Quién responde cuando una acción pide aprobación. Lo pone la interfaz: la terminal,
+    # los botones de Slack. Sin nadie delante, todo lo que escribe se rechaza.
     approver: Approver = read_only_approver
-    read_only: bool = True
     mcp: Sequence[str] | None = None
+
+    @property
+    def can_approve(self) -> bool:
+        """Si en este trabajo hay una persona que pueda aprobar una acción."""
+        return self.approver is not read_only_approver
 
 
 @dataclass(frozen=True)

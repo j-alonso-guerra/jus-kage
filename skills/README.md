@@ -48,4 +48,4 @@ skills:
 
 ## Skills previstas
 
-`revisar-pr` existe. `crear-tarea` y `resumen-diario` llegan con las fases 3 y 4.
+`revisar-pr` y `crear-tarea` existen. `resumen-diario` llega con la fase 4.

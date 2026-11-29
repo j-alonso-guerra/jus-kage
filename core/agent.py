@@ -76,7 +76,7 @@ from core.permissions import (
     describe_action,
 )
 from core.profile import LoadedProfile
-from core.prompt import build_system_prompt, build_user_message
+from core.prompt import build_system_prompt, build_user_message, owner_name
 from core.sessions import Session, SessionStore
 
 # Variables del `.env` de un perfil que el motor necesita ver (credenciales del modelo,
@@ -174,7 +174,7 @@ def plan_job(
         skipped=dict(selection.skipped),
         unmatched=selection.unmatched,
         system_prompt=build_system_prompt(
-            settings=request.settings, profile=profile, memory=memory, read_only=request.read_only
+            settings=request.settings, profile=profile, memory=memory
         ),
         user_message=build_user_message(
             request.prompt,
@@ -183,6 +183,8 @@ def plan_job(
             mcp=connected,
             unavailable=selection.skipped,
             now=now or dt.datetime.now().astimezone(),
+            can_approve=request.can_approve,
+            owner=owner_name(request.settings),
         ),
         policy=policy,
         resume=resume,
@@ -513,6 +515,7 @@ class Job:
                 "mcp": list(plan.servers),
                 "max_turns": plan.max_turns,
                 "max_budget_usd": plan.max_budget_usd,
+                "can_approve": request.can_approve,
             },
         )
         for name, reason in plan.skipped.items():

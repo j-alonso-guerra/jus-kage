@@ -8,6 +8,10 @@ perfil lista en `slack.allowed_users`. Un hilo es una sesión: la primera orden 
 hilo y cada respuesta dentro de él retoma la misma conversación, también después de
 reiniciar el proceso. En un hilo corre un trabajo a la vez.
 
+Cuando una acción escribe fuera de la memoria, quien dio la orden recibe la acción
+exacta con dos botones, Aprobar y Rechazar. Si la orden se dio en un canal, la
+pregunta llega por mensaje directo: lo que se va a ejecutar no se publica en el canal.
+
 Los tokens (`SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`) van en el `.env` del perfil.
 
 `SlackBot` no sabe nada de Bolt: recibe eventos ya decodificados y un cliente con los
@@ -18,12 +22,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import re
+import secrets
 import signal
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,7 +43,9 @@ from slack_sdk.web.async_client import AsyncWebClient
 from core.agent import Job
 from core.config import Layout, Settings
 from core.events import JobRequest, JobResult, Notice, ToolCall
+from core.permissions import ApprovalRequest, ApprovalResponse, approval_reason, approval_text
 from core.profile import LoadedProfile
+from core.prompt import owner_name
 from core.sessions import thread_key
 from core.skills import Skill, route
 
@@ -49,6 +57,14 @@ CANCEL_WORDS = frozenset({"cancelar", "cancela", "detente", "para", "stop"})
 
 # Un bloque `markdown` admite 12 000 caracteres por mensaje.
 MARKDOWN_LIMIT = 10_000
+# Una acción se aprueba entera o no se aprueba: si no cabe en el mensaje, se rechaza.
+APPROVAL_LIMIT = 9_000
+APPROVAL_CHUNK = 2_900  # un bloque de texto de Slack admite 3 000 caracteres
+# En el formato de respaldo el texto va escapado, y un `&` pasa a ocupar cinco caracteres.
+PLAIN_APPROVAL_CHUNK = APPROVAL_CHUNK // 5
+ANSWERED_APPROVALS = 200  # cuántas aprobaciones ya respondidas se recuerdan
+APPROVE_ACTION = "kage_aprobar"
+REJECT_ACTION = "kage_rechazar"
 PROGRESS_INTERVAL = 3.0  # segundos entre dos ediciones del mensaje de avance
 SEEN_EVENTS = 500
 CONNECT_TIMEOUT = 60.0  # segundos para abrir la conexión de Socket Mode
@@ -253,6 +269,123 @@ class _Running:
 
     job: Job | None = None
     cancelled: bool = False
+    held: bool = False  # ocupa uno de los puestos de `max_jobs`
+
+
+@dataclass
+class _Approval:
+    """Una acción que espera el sí o el no de quien dio la orden."""
+
+    id: str
+    user: str  # la única persona que puede responder
+    key: str  # el hilo del trabajo
+    text: str  # la acción, tal como se muestra
+    reason: str
+    answer: asyncio.Future[tuple[str, str]]  # (veredicto, quién)
+    expires: int  # hora Unix
+    origin: str = ""  # canal donde se dio la orden, si la pregunta va por mensaje directo
+    plain: bool = False  # Slack rechazó el bloque de texto preformateado
+    channel: str = ""
+    ts: str = ""
+
+
+_OUTCOMES = {
+    "approved": "✅ Aprobada por <@{who}>.",
+    "rejected": "🚫 Rechazada por <@{who}>: no se ejecutó.",
+    "expired": "⌛ Caducó sin respuesta: no se ejecutó.",
+    "cancelled": "🚫 El trabajo se interrumpió: no se ejecutó.",
+    "closed": "🚫 Kage se cerró antes de recibir respuesta: no se ejecutó.",
+}
+_REPLIES = {
+    "approved": "",
+    "rejected": "",
+    "expired": "Nadie respondió a tiempo a la petición de aprobación: la acción no se ejecutó.",
+    "cancelled": "El usuario interrumpió el trabajo antes de responder.",
+    "closed": "Kage se cerró antes de recibir respuesta: la acción no se ejecutó.",
+}
+_FENCE = "`" * 3
+
+
+def _pieces(text: str, limit: int) -> list[str]:
+    """Parte un texto en trozos de hasta `limit` caracteres, por líneas cuando se puede.
+
+    Unidos de nuevo dan el texto original: no se pierde ni un salto de línea.
+    """
+    pieces: list[str] = []
+    current = ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > limit:
+            if current:
+                pieces.append(current)
+                current = ""
+            pieces.append(line[:limit])
+            line = line[limit:]
+        if len(current) + len(line) > limit:
+            pieces.append(current)
+            current = ""
+        current += line
+    if current:
+        pieces.append(current)
+    return pieces or [""]
+
+
+def approval_blocks(approval: _Approval, outcome: str | None = None) -> list[dict[str, Any]]:
+    """El mensaje de una aprobación: la acción exacta y, mientras espera, los botones."""
+    head = f"🔐 *Kage necesita tu aprobación*\n{escape(approval.reason)}"
+    blocks: list[dict[str, Any]] = [{"type": "section", "text": {"type": "mrkdwn", "text": head}}]
+    size = PLAIN_APPROVAL_CHUNK if approval.plain else APPROVAL_CHUNK
+    for piece in _pieces(approval.text, size):
+        if approval.plain:
+            code = escape(piece).replace(_FENCE, "'" * 3)
+            text = f"{_FENCE}{code}{_FENCE}"
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": text}})
+        else:
+            # Texto preformateado: Slack lo muestra tal cual, sin interpretar nada.
+            blocks.append(
+                {
+                    "type": "rich_text",
+                    "elements": [
+                        {
+                            "type": "rich_text_preformatted",
+                            "elements": [{"type": "text", "text": piece}],
+                        }
+                    ],
+                }
+            )
+    if outcome is None:
+        blocks.append(
+            {
+                "type": "actions",
+                "elements": [
+                    {
+                        "type": "button",
+                        "style": "primary",
+                        "text": {"type": "plain_text", "text": "Aprobar"},
+                        "action_id": APPROVE_ACTION,
+                        "value": approval.id,
+                    },
+                    {
+                        "type": "button",
+                        "style": "danger",
+                        "text": {"type": "plain_text", "text": "Rechazar"},
+                        "action_id": REJECT_ACTION,
+                        "value": approval.id,
+                    },
+                ],
+            }
+        )
+        clock = time.strftime("%H:%M", time.localtime(approval.expires))
+        note = (
+            f"Solo tú puedes responder · caduca a las <!date^{approval.expires}^{{time}}|{clock}>"
+        )
+        if approval.origin:
+            note += f" · orden dada en <#{approval.origin}>"
+    else:
+        note = outcome
+    if approval.plain and _FENCE in approval.text:
+        note += " · tres acentos graves seguidos se muestran como tres comillas simples"
+    blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": note}]})
+    return blocks
 
 
 @dataclass
@@ -317,6 +450,7 @@ class SlackBot:
         client: Any,
         bot_user_id: str,
         progress_interval: float = PROGRESS_INTERVAL,
+        approval_timeout: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.layout, self.settings, self.profile, self.skills = layout, settings, profile, skills
@@ -325,10 +459,18 @@ class SlackBot:
         self._allowed = frozenset(profile.config.slack.allowed_users)
         self._slots = asyncio.Semaphore(profile.config.slack.max_jobs)
         self._running: dict[str, _Running] = {}
+        self._approvals: dict[str, _Approval] = {}
+        self._answered: OrderedDict[str, None] = OrderedDict()
         self._tasks: set[asyncio.Task[None]] = set()
         self._seen: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._told: set[str] = set()
         self._closing = False
+        # Segundos que espera una aprobación antes de darse por rechazada.
+        self._approval_timeout = (
+            profile.config.slack.approval_timeout_minutes * 60
+            if approval_timeout is None
+            else approval_timeout
+        )
         self._progress_interval = progress_interval
         self._clock = clock
 
@@ -352,7 +494,7 @@ class SlackBot:
         key = thread_key(incoming.channel, incoming.thread_ts)
         running = self._running.get(key)
         if incoming.text.lower().strip(" .!") in CANCEL_WORDS:
-            await self._cancel(incoming, running)
+            await self._cancel(incoming, key, running)
             return
         if running is not None:
             await self._say(
@@ -364,7 +506,11 @@ class SlackBot:
 
         # Se anota antes de ceder el control: dos mensajes seguidos no abren dos trabajos.
         running = self._running[key] = _Running()
-        task = asyncio.create_task(self._work(incoming, key, running))
+        self._spawn(self._work(incoming, key, running))
+
+    def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
+        """Lanza una tarea que `drain()` sabe esperar."""
+        task = asyncio.create_task(work)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
@@ -408,11 +554,12 @@ class SlackBot:
         else:
             self._told.add(incoming.user)  # un solo aviso por persona
 
-    async def _cancel(self, incoming: Incoming, running: _Running | None) -> None:
+    async def _cancel(self, incoming: Incoming, key: str, running: _Running | None) -> None:
         if running is None:
             await self._say(incoming, "No hay ningún trabajo en curso en este hilo.")
             return
         running.cancelled = True
+        self._settle(key, "cancelled")
         if running.job is not None:
             await running.job.interrupt()
         await self._say(incoming, "Interrumpiendo…")
@@ -429,7 +576,6 @@ class SlackBot:
 
     async def _work(self, incoming: Incoming, key: str, running: _Running) -> None:
         progress = _Progress("⏳ Trabajando…")
-        held = False
         try:
             if self._slots.locked():
                 progress.header = "⏳ En cola…"
@@ -437,14 +583,14 @@ class SlackBot:
                 # Con un puesto libre, tomarlo no cede el control: nadie se cuela entre
                 # mirar y tomar, y lo que dice el mensaje es lo que pasa.
                 await self._slots.acquire()
-                held = True
+                running.held = True
             posted = await self.client.chat_postMessage(
                 channel=incoming.channel, thread_ts=incoming.thread_ts, text=progress.text()
             )
             progress.ts = posted["ts"]
-            if not held:
+            if not running.held:
                 await self._slots.acquire()
-                held = True
+                running.held = True
                 progress.header = "⏳ Trabajando…"
                 if not running.cancelled:
                     await self._edit(incoming, progress, text=progress.text(), quiet=True)
@@ -475,7 +621,8 @@ class SlackBot:
                 with contextlib.suppress(Exception):
                     await self._edit(incoming, progress, text=text)
         finally:
-            if held:
+            if running.held:
+                running.held = False
                 self._slots.release()
             self._running.pop(key, None)
 
@@ -490,6 +637,7 @@ class SlackBot:
             settings=self.settings,
             interface="slack",
             skill=skill,
+            approver=functools.partial(self._ask, incoming, key, progress),
         )
         job = running.job = Job(request, key)
         job.journal(
@@ -546,6 +694,154 @@ class SlackBot:
                 incoming,
                 "No pude enviar el resto de la respuesta. Pídeme en este hilo que la repita.",
             )
+
+    # -- aprobaciones
+
+    async def _ask(
+        self, incoming: Incoming, key: str, progress: _Progress, request: ApprovalRequest
+    ) -> ApprovalResponse:
+        """Le muestra la acción exacta a quien dio la orden y espera su respuesta.
+
+        En un mensaje directo la pregunta va en el mismo hilo. Si la orden se dio en un
+        canal, va por mensaje directo: lo que se va a ejecutar no se publica en el canal.
+        """
+        text = approval_text(request)
+        if len(text) > APPROVAL_LIMIT:
+            return ApprovalResponse(
+                False,
+                f"La acción ocupa {len(text)} caracteres y en el mensaje de aprobación de Slack "
+                f"caben {APPROVAL_LIMIT}. {owner_name(self.settings)} tiene que verla entera "
+                "para aprobarla: acórtala o divídela en pasos.",
+                "slack",
+            )
+        wait = self._approval_timeout
+        approval = _Approval(
+            id=secrets.token_hex(8),
+            user=incoming.user,
+            key=key,
+            text=text,
+            reason=approval_reason(request),
+            answer=asyncio.get_running_loop().create_future(),
+            expires=int(time.time() + wait),
+            origin="" if incoming.is_dm else incoming.channel,
+        )
+        self._approvals[approval.id] = approval
+        running = self._running.get(key)
+        released = False
+        try:
+            await self._post_approval(incoming, approval)
+            progress.header = "🔐 Esperando tu aprobación…" + (
+                "" if incoming.is_dm else " Te la pedí por mensaje directo."
+            )
+            await self._edit(incoming, progress, text=progress.text(), quiet=True)
+            if running is not None and running.held:
+                # Esperar a una persona puede llevar un buen rato: mientras tanto el
+                # puesto queda libre para los trabajos de otros hilos.
+                running.held, released = False, True
+                self._slots.release()
+            try:
+                verdict, who = await asyncio.wait_for(approval.answer, wait)
+            except TimeoutError:
+                verdict, who = "expired", ""
+        except asyncio.CancelledError:
+            # El motor retiró la pregunta: el trabajo se interrumpió.
+            self._spawn(self._close_approval(approval, _OUTCOMES["cancelled"]))
+            raise
+        finally:
+            self._approvals.pop(approval.id, None)
+            self._answered[approval.id] = None
+            while len(self._answered) > ANSWERED_APPROVALS:
+                self._answered.popitem(last=False)
+        log.info("aprobación %s · %s · %s", approval.id, verdict, who or "nadie")
+        self._spawn(self._close_approval(approval, _OUTCOMES[verdict].format(who=who)))
+        if released and running is not None:
+            if self._slots.locked():
+                progress.header = "⏳ En cola…"
+                await self._edit(incoming, progress, text=progress.text(), quiet=True)
+            await self._slots.acquire()
+            running.held = True
+        progress.header = "⏳ Trabajando…"
+        await self._edit(incoming, progress, text=progress.text(), quiet=True)
+        return ApprovalResponse(verdict == "approved", _REPLIES[verdict], who or verdict)
+
+    async def _post_approval(self, incoming: Incoming, approval: _Approval) -> None:
+        target: dict[str, Any] = (
+            {"channel": incoming.channel, "thread_ts": incoming.thread_ts}
+            if incoming.is_dm
+            else {"channel": incoming.user}  # un ID de usuario abre su mensaje directo
+        )
+        # El texto alternativo es lo que sale en las notificaciones: va sin la acción.
+        notice = "Kage necesita tu aprobación para continuar."
+        try:
+            posted = await self.client.chat_postMessage(
+                **target, text=notice, blocks=approval_blocks(approval)
+            )
+        except SlackApiError as error:
+            log.warning("Slack rechazó el mensaje de aprobación (%s); va en formato simple", error)
+            approval.plain = True
+            posted = await self.client.chat_postMessage(
+                **target, text=notice, blocks=approval_blocks(approval)
+            )
+        approval.channel, approval.ts = str(posted["channel"]), str(posted["ts"])
+
+    async def _close_approval(self, approval: _Approval, outcome: str) -> None:
+        """Quita los botones y deja escrito cómo terminó la aprobación."""
+        if not approval.ts:
+            return
+        try:
+            await self.client.chat_update(
+                channel=approval.channel,
+                ts=approval.ts,
+                text=outcome,
+                blocks=approval_blocks(approval, outcome),
+            )
+        except SLACK_ERRORS as error:
+            log.warning("no se pudo cerrar el mensaje de la aprobación %s: %s", approval.id, error)
+
+    def _settle(self, key: str | None, verdict: str) -> None:
+        """Da por respondidas las aprobaciones pendientes de un hilo (o de todos)."""
+        for approval in self._approvals.values():
+            if key in (None, approval.key) and not approval.answer.done():
+                approval.answer.set_result((verdict, ""))
+
+    async def on_action(self, body: Mapping[str, Any]) -> None:
+        """Alguien pulsó Aprobar o Rechazar."""
+        action = (body.get("actions") or [{}])[0]
+        user = str((body.get("user") or {}).get("id") or "")
+        approval_id = str(action.get("value") or "")
+        approval = self._approvals.get(approval_id)
+        container = body.get("container") or {}
+        channel, ts = container.get("channel_id"), container.get("message_ts")
+        if approval_id in self._answered or (approval is not None and approval.answer.done()):
+            # Un segundo clic sobre una aprobación que se acaba de responder: su mensaje
+            # ya dice (o está por decir) cómo terminó, y eso no se toca.
+            return
+        if approval is None:
+            # Botones de una aprobación que este proceso no conoce: quedó a medias cuando
+            # Kage se reinició. Se quitan para que no parezca que todavía se puede aprobar.
+            old = [
+                block
+                for block in (body.get("message") or {}).get("blocks") or []
+                if block.get("type") not in ("actions", "context")
+            ]
+            note = "Esta aprobación ya no está vigente: no se ejecutó nada."
+            old.append({"type": "context", "elements": [{"type": "mrkdwn", "text": note}]})
+            with contextlib.suppress(*SLACK_ERRORS):
+                await self.client.chat_update(channel=channel, ts=ts, text=note, blocks=old)
+            return
+        if user != approval.user or user not in self._allowed:
+            log.warning(
+                "%s quiso responder la aprobación %s de %s", user, approval.id, approval.user
+            )
+            with contextlib.suppress(*SLACK_ERRORS):
+                await self.client.chat_postEphemeral(
+                    channel=channel,
+                    user=user,
+                    text=f"Solo <@{approval.user}> puede responder a esta aprobación.",
+                )
+            return
+        verdict = "approved" if action.get("action_id") == APPROVE_ACTION else "rejected"
+        approval.answer.set_result((verdict, user))
 
     # -- salida
 
@@ -621,6 +917,7 @@ class SlackBot:
         no terminó.
         """
         self._closing = True
+        self._settle(None, "closed")
         for running in list(self._running.values()):
             running.cancelled = True
             if running.job is not None:
@@ -758,6 +1055,11 @@ def register(app: AsyncApp, bot: SlackBot) -> None:
     @app.event("message")
     async def on_message(event: dict[str, Any]) -> None:
         await bot.handle(event)
+
+    @app.action(re.compile(f"^({APPROVE_ACTION}|{REJECT_ACTION})$"))
+    async def on_button(ack: Any, body: dict[str, Any]) -> None:
+        await ack()
+        await bot.on_action(body)
 
 
 async def serve(

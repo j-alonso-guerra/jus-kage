@@ -30,8 +30,9 @@ VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 EffortLevel = Literal["low", "medium", "high", "xhigh", "max"]
 
-# Herramientas base del agente. En la fase 1 no hay ninguna que escriba archivos:
-# la única escritura permitida es la memoria, que tiene sus propias herramientas.
+# Herramientas base del agente. Ninguna escribe archivos: lo que escribe fuera de la
+# memoria (comentar un PR, crear una tarea) pasa por Bash o por un servidor MCP, y pide
+# aprobación.
 DEFAULT_TOOLS = ("Read", "Grep", "Glob", "Bash", "ToolSearch")
 
 
@@ -169,6 +170,8 @@ class Slack(_Model):
     allowed_users: tuple[str, ...] = ()
     # Trabajos a la vez, sumando todos los hilos. En cada hilo corre uno solo.
     max_jobs: int = Field(default=2, ge=1, le=20)
+    # Cuánto espera una aprobación antes de darse por rechazada.
+    approval_timeout_minutes: int = Field(default=30, ge=1, le=1440)
 
     @field_validator("allowed_users")
     @classmethod

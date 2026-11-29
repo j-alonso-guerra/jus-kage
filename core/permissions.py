@@ -18,12 +18,14 @@ hooks y callbacks del motor que esté en uso.
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import json
 import os
 import re
+import unicodedata
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -48,14 +50,18 @@ class Decision:
     level: Level
     reason: str = ""
     hint: str = ""  # cómo lograr lo mismo de una forma permitida, si la hay
+    # Si la política sabe qué programa corre y que sus argumentos son solo datos (el texto
+    # de un comentario, el título de un issue). Cuando no lo sabe, además busca órdenes
+    # prohibidas en el texto crudo del comando.
+    understood: bool = True
 
 
 def _free(reason: str = "") -> Decision:
     return Decision(Level.FREE, reason)
 
 
-def _ask(reason: str) -> Decision:
-    return Decision(Level.ASK, reason)
+def _ask(reason: str, *, understood: bool = False) -> Decision:
+    return Decision(Level.ASK, reason, understood=understood)
 
 
 def _never(reason: str, hint: str = "") -> Decision:
@@ -63,7 +69,21 @@ def _never(reason: str, hint: str = "") -> Decision:
 
 
 def _worst(first: Decision, second: Decision) -> Decision:
-    return second if _SEVERITY[second.level] > _SEVERITY[first.level] else first
+    worse = second if _SEVERITY[second.level] > _SEVERITY[first.level] else first
+    understood = first.understood and second.understood
+    return worse if worse.understood == understood else replace(worse, understood=understood)
+
+
+def _noting(decision: Decision, note: str) -> Decision:
+    """La misma decisión con un aviso para quien aprueba. Lo libre pasa a pedir aprobación.
+
+    Se usa cuando lo que se ejecuta puede no ser lo que se lee: el aviso va en el motivo
+    y la acción deja de contar como entendida.
+    """
+    if decision.level is Level.NEVER:
+        return decision
+    reason = f"{decision.reason} · {note}" if decision.reason else note
+    return Decision(Level.ASK, reason, decision.hint, understood=False)
 
 
 # --------------------------------------------------------------------------- shell
@@ -242,6 +262,53 @@ _GH_READ = frozenset(
     }
 )  # fmt: skip
 _GH_READ_GROUPS = frozenset({"search", "status", "version", "help"})
+_GH_READ_MORE = frozenset(
+    {
+        ("alias", "list"), ("extension", "list"), ("config", "get"), ("config", "list"),
+        ("secret", "list"), ("variable", "list"), ("variable", "get"),
+        ("ssh-key", "list"), ("gpg-key", "list"),
+    }
+)  # fmt: skip
+# Escrituras cuyos argumentos son solo datos: el texto de un comentario puede nombrar
+# cualquier comando sin que eso lo ejecute.
+_GH_PLAIN_WRITES = frozenset(
+    {
+        ("pr", "comment"), ("pr", "review"), ("pr", "create"), ("pr", "edit"), ("pr", "close"),
+        ("pr", "reopen"), ("pr", "ready"), ("issue", "create"), ("issue", "comment"),
+        ("issue", "edit"), ("issue", "close"), ("issue", "reopen"),
+        ("label", "create"), ("label", "edit"),
+    }
+)  # fmt: skip
+# Grupos de `gh` que cambian qué ejecuta `gh` o con qué credencial: no se aprueban.
+_GH_NEVER_GROUPS = {
+    "alias": "cambia qué ejecuta `gh`",
+    "extension": "instala o ejecuta código ajeno en `gh`",
+    "config": "cambia la configuración de `gh`",
+    "auth": "cambia las credenciales de GitHub",
+    "secret": "cambia secretos de integración continua",
+    "variable": "cambia variables de integración continua",
+    "ssh-key": "cambia las llaves de la cuenta",
+    "gpg-key": "cambia las llaves de la cuenta",
+}
+_GH_NEVER_ACTIONS = {
+    ("workflow", "run"): "lanza un workflow, que puede desplegar",
+    ("workflow", "enable"): "cambia qué workflows corren",
+    ("workflow", "disable"): "cambia qué workflows corren",
+    ("release", "create"): "publica una versión",
+    ("release", "upload"): "publica archivos en una versión",
+    ("release", "edit"): "cambia una versión publicada",
+    ("repo", "archive"): "archiva un repositorio",
+    ("repo", "rename"): "renombra un repositorio",
+}
+# `gh api` hacia estas rutas fusiona, despliega o lanza workflows, con el método que sea.
+_GH_API_NEVER = re.compile(
+    r"/(pulls/\d+/merge|merges|merge-upstream|deployments|dispatches|pages/builds"
+    r"|actions/runs/\d+/(rerun|approve)|environments)\b"
+)
+_GRAPHQL_NEVER = re.compile(
+    r"\b(mergePullRequest|enablePullRequestAutoMerge|mergeBranch|createDeployment"
+    r"|delete[A-Z]\w*|updateRef|createCommitOnBranch)\b"
+)
 
 _GIT_READ = frozenset(
     {
@@ -414,6 +481,10 @@ class Policy:
             pieces = [text.split("=", 1)[1]]
         elif text.startswith("-"):
             return []
+        # `campo=@archivo` y `@archivo` (gh api, curl): el contenido del archivo se envía.
+        attached = re.search(r"(?:^|=)@(.+)$", pieces[0])
+        if attached:
+            pieces.insert(0, attached.group(1))
         found = []
         for piece in pieces:
             if not piece:
@@ -538,16 +609,24 @@ class Policy:
             for simple in parsed.commands:
                 decision = _worst(decision, self._classify_simple(simple, cursor, depth))
             if parsed.complex:
-                decision = _worst(decision, _ask("usa subshells, here-docs o sustituciones"))
+                decision = _noting(decision, "usa subshells, here-docs o sustituciones")
 
         if decision.level is Level.NEVER:
             return decision
+        # Lo que el shell ejecutaría dentro del comando, respetando las comillas: el texto
+        # de un comentario entre comillas simples puede llevar acentos graves.
         for inner in _nested_commands(command):
             nested = self._classify_bash(inner, base, depth + 1)
             if nested.level is Level.NEVER:
                 return nested
-            decision = _worst(decision, _ask("ejecuta un comando dentro de otro"))
-        if decision.level is not Level.FREE:
+            decision = _noting(decision, f"ejecuta otro comando dentro: `{_brief(inner)}`")
+        if decision.level is not Level.FREE and not decision.understood:
+            # Cinturón para lo que no se entendió del todo: se mira el texto crudo, sin
+            # fiarse de las comillas.
+            for inner in _nested_commands(command, respect_quotes=False):
+                nested = self._classify_bash(inner, base, depth + 1)
+                if nested.level is Level.NEVER:
+                    return nested
             for pattern, label in _NEVER_RAW:
                 if pattern.search(command):
                     return _never(label)
@@ -573,7 +652,7 @@ class Policy:
                 reason = self.protected_reason(path)
                 if reason:
                     return _never(f"{path} {reason}")
-            decision = _worst(decision, _ask(f"escribe en {target.text}"))
+            decision = _worst(decision, _ask(f"escribe en {target.text}", understood=True))
         for source in simple.reads:
             decision = _worst(decision, self._check_read_arg(source, base))
         return decision
@@ -637,8 +716,10 @@ class Policy:
             return _never(sweep, "Apunta a un subdirectorio concreto o usa la herramienta Grep.")
 
         decision = self._dispatch(name, args, rest, cursor, depth)
-        if dynamic and decision.level is Level.FREE:
-            decision = _ask("usa expansiones del shell que no se pueden verificar")
+        if dynamic:
+            decision = _noting(
+                decision, "usa expansiones del shell: lo que se ejecuta puede no ser lo que se lee"
+            )
         return decision
 
     def _dispatch(
@@ -662,7 +743,7 @@ class Policy:
             forced = any(c in flags for c in "rRf") or "--recursive" in args or "--force" in args
             if forced or any(token.glob for token in rest):
                 return _never("borrado recursivo, forzado o con comodines")
-            return _ask("borra archivos")
+            return _ask("borra archivos", understood=True)
         if name == "cd":
             target = self._resolve(args[0] if args else "~", base)
             if not _inside(target, self.read_roots):
@@ -822,7 +903,7 @@ class Policy:
                 return _never("git push que borra o fuerza una rama")
             if any(re.search(r"(^|[:/])(main|master)$", a) for a in positional[1:]):
                 return _never("git push directo a la rama principal")
-            return _ask("publica commits")
+            return _ask("publica commits", understood=True)
         if sub == "branch" and (
             any(a in ("--delete",) for a in rest) or any(c in short_flags for c in "dD")
         ):
@@ -858,7 +939,7 @@ class Policy:
             filters = any(flag in _GIT_BRANCH_FILTERS for flag in flags)
             if only_list_flags and (not positional or filters):
                 return _free()
-            return _ask("crea o cambia una rama")
+            return _ask("crea o cambia una rama", understood=True)
         if sub == "tag" and (
             not rest or rest[0] in ("-l", "--list") or rest[0].startswith("--sort")
         ):
@@ -869,7 +950,9 @@ class Policy:
             return _free()
         if sub == "stash" and rest[:1] == ["show"]:
             return _free()
-        return _ask(f"git {sub} cambia el repositorio")
+        # El mensaje de un commit o el nombre de una rama son datos, no comandos.
+        plain = sub in ("add", "commit", "tag", "switch", "checkout", "merge", "fetch", "pull")
+        return _ask(f"git {sub} cambia el repositorio", understood=plain)
 
 
 def _classify_gh(args: list[str]) -> Decision:
@@ -890,9 +973,16 @@ def _classify_gh(args: list[str]) -> Decision:
         return _never("borra la rama del PR")
     if group == "api":
         return _classify_gh_api(args[1:])
-    if group in _GH_READ_GROUPS or (group, action) in _GH_READ:
+    if group in _GH_READ_GROUPS or (group, action) in _GH_READ | _GH_READ_MORE:
         return _free()
-    return _ask(f"gh {group} {action}".strip() + " cambia algo en GitHub")
+    if group in _GH_NEVER_GROUPS:
+        return _never(f"gh {group} {action}".strip() + f" {_GH_NEVER_GROUPS[group]}")
+    if (group, action) in _GH_NEVER_ACTIONS:
+        return _never(f"gh {group} {action} {_GH_NEVER_ACTIONS[(group, action)]}")
+    return _ask(
+        f"gh {group} {action}".strip() + " cambia algo en GitHub",
+        understood=(group, action) in _GH_PLAIN_WRITES,
+    )
 
 
 def _classify_gh_api(args: list[str]) -> Decision:
@@ -920,25 +1010,89 @@ def _classify_gh_api(args: list[str]) -> Decision:
         return _never("gh api con DELETE borra datos en GitHub")
     if verb == "GET":
         return _free()
-    return _ask(f"gh api con {verb} cambia algo en GitHub")
+    # Lo que `gh pr merge` tiene prohibido no se consigue llamando a la API a mano.
+    endpoint = _gh_api_endpoint(args)
+    if _GH_API_NEVER.search("/" + endpoint.split("?", 1)[0].strip("/")):
+        return _never("gh api hacia una ruta que fusiona, despliega o lanza workflows")
+    graphql = endpoint.strip("/") == "graphql"
+    if graphql and any(_GRAPHQL_NEVER.search(arg) for arg in args):
+        return _never("gh api graphql con una mutación que fusiona, despliega o borra")
+    # Una consulta de GraphQL puede hacer cualquier cosa: no cuenta como entendida.
+    return _ask(
+        f"gh api con {verb} cambia algo en GitHub", understood=bool(endpoint) and not graphql
+    )
 
 
-def _nested_commands(command: str) -> list[str]:
-    """Comandos metidos en `$(…)` o entre acentos graves."""
-    found: list[str] = []
+# Opciones de `gh api` que llevan un valor aparte: ese valor no es la ruta.
+_GH_API_VALUE_OPTIONS = frozenset(
+    {
+        "-X", "--method", "-f", "--raw-field", "-F", "--field", "--input", "-H", "--header",
+        "-q", "--jq", "-t", "--template", "-p", "--preview", "--hostname", "--cache",
+    }
+)  # fmt: skip
+
+
+def _gh_api_endpoint(args: list[str]) -> str:
+    """La ruta a la que llama `gh api`: el primer argumento que no es opción ni su valor."""
     index = 0
-    while True:
-        start = command.find("$(", index)
-        if start < 0:
-            break
-        depth, cursor = 1, start + 2
-        while cursor < len(command) and depth:
-            depth += {"(": 1, ")": -1}.get(command[cursor], 0)
-            cursor += 1
-        found.append(command[start + 2 : cursor - 1 if depth == 0 else cursor])
-        index = start + 2
-    found += re.findall(r"`([^`]*)`", command)
+    while index < len(args):
+        arg = args[index]
+        if arg in _GH_API_VALUE_OPTIONS:
+            index += 2
+        elif arg.startswith("-"):
+            index += 1
+        else:
+            return arg
+    return ""
+
+
+def _nested_commands(command: str, *, respect_quotes: bool = True) -> list[str]:
+    """Comandos metidos en `$(…)` o entre acentos graves.
+
+    Con `respect_quotes` solo cuentan los que el shell ejecutaría: dentro de comillas
+    simples no se ejecuta nada. Sin él se devuelve todo lo que tenga esa forma, para
+    cuando no hay garantía de haber entendido las comillas.
+    """
+    found: list[str] = []
+    index, length = 0, len(command)
+    in_double = False
+    while index < length:
+        char = command[index]
+        if respect_quotes and char == "\\":
+            index += 2
+            continue
+        if respect_quotes and not in_double and char == "'":
+            end = command.find("'", index + 1)
+            index = length if end < 0 else end + 1
+            continue
+        if respect_quotes and not in_double and command.startswith("$'", index):
+            # Comillas ANSI: `$'…'` admite `\'` dentro, así que no terminan en la primera.
+            index += 2
+            while index < length and command[index] != "'":
+                index += 2 if command[index] == "\\" else 1
+            index += 1
+            continue
+        if respect_quotes and char == '"':
+            in_double = not in_double
+        elif char == "`":
+            end = command.find("`", index + 1)
+            found.append(command[index + 1 : length if end < 0 else end])
+            index = length if end < 0 else end + 1
+            continue
+        elif command.startswith("$(", index):
+            depth, cursor = 1, index + 2
+            while cursor < length and depth:
+                depth += {"(": 1, ")": -1}.get(command[cursor], 0)
+                cursor += 1
+            found.append(command[index + 2 : cursor - 1 if depth == 0 else cursor])
+            index += 1  # sigue por dentro: puede haber otra sustitución anidada
+        index += 1
     return [inner for inner in found if inner.strip()]
+
+
+def _brief(text: str, limit: int = 80) -> str:
+    line = " ".join(text.split())
+    return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
 def build_policy(
@@ -1004,15 +1158,96 @@ Approver = Callable[[ApprovalRequest], Awaitable[ApprovalResponse]]
 Recorder = Callable[[str, dict[str, Any]], None]
 
 READ_ONLY_MESSAGE = (
-    "Kage está en modo solo lectura: esta acción necesita aprobación y esta interfaz todavía "
-    "no puede pedirla. No la ejecutes ni busques otra forma de hacerla; muéstrale al usuario "
-    "la acción exacta (el comando o la llamada) para que decida hacerla él."
+    "Kage está en modo solo lectura: esta acción necesita aprobación y en este trabajo no hay "
+    "una persona que pueda darla. No la ejecutes ni busques otra forma de hacerla; muéstrale "
+    "al usuario la acción exacta (el comando o la llamada) para que decida hacerla él."
 )
 
 
 async def read_only_approver(request: ApprovalRequest) -> ApprovalResponse:
-    """Aprobador de la fase 1: nada que escriba se ejecuta."""
+    """Aprobador de los trabajos sin nadie delante: nada que escriba se ejecuta."""
     return ApprovalResponse(False, READ_ONLY_MESSAGE, "solo-lectura")
+
+
+# Categorías Unicode que no se ven o que mueven el texto: controles, caracteres de
+# formato (ancho cero, dirección de lectura, etiquetas), sustitutos, uso privado, sin
+# asignar y separadores de línea o de párrafo.
+_UNSEEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+# Letras y marcas que se dibujan en blanco, y selectores de variación.
+_UNSEEN_CHARS = frozenset(
+    map(
+        chr,
+        [0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0,
+         *range(0x180B, 0x1810), *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)],
+    )
+)  # fmt: skip
+
+
+def _unseen(char: str) -> bool:
+    if char in "\n\t":
+        return False
+    return char in _UNSEEN_CHARS or unicodedata.category(char) in _UNSEEN_CATEGORIES
+
+
+def visible(text: str) -> str:
+    """El mismo texto con lo invisible a la vista.
+
+    Una acción se aprueba por lo que se ve. Los caracteres de control (que en una
+    terminal borran o recolocan texto), los de ancho cero, los que invierten la
+    dirección de lectura y los que se dibujan en blanco se muestran como `\\uXXXX`,
+    para que no escondan nada.
+    """
+    if text.isascii() and text.isprintable():
+        return text
+    return "".join(
+        (f"\\u{ord(char):04x}" if ord(char) <= 0xFFFF else f"\\U{ord(char):08x}")
+        if _unseen(char)
+        else char
+        for char in text
+    )
+
+
+def approval_reason(request: ApprovalRequest) -> str:
+    """Por qué se pide aprobación, en una línea y sin nada escondido.
+
+    El motivo cita trozos del comando, así que pasa por el mismo filtro que la acción.
+    """
+    return " ".join(visible(request.reason).split())
+
+
+_UNSEEN_NOTE = "(lo invisible o de control aparece como \\uXXXX)"
+
+
+def approval_text(request: ApprovalRequest) -> str:
+    """Lo que ve quien aprueba: la acción completa.
+
+    De un comando, el comando. De cualquier otra herramienta, su nombre y cada
+    argumento entero: aprobar «crea una tarea» sin ver su texto no sería aprobar la
+    acción.
+    """
+    raw = _approval_raw(request)
+    shown = visible(raw)
+    return shown if shown == raw else f"{shown}\n{_UNSEEN_NOTE}"
+
+
+def _approval_raw(request: ApprovalRequest) -> str:
+    if request.tool == "Bash":
+        return request.action or "(comando vacío)"
+    if request.tool.startswith("mcp__"):
+        _, server, tool = (request.tool.split("__", 2) + ["", ""])[:3]
+        lines = [f"{server}.{tool}"]
+    else:
+        lines = [request.tool]
+    for key, value in request.tool_input.items():
+        if isinstance(value, str) and "\n" in value:
+            lines.append(f"{key}:")
+            lines += [f"  | {line}" for line in value.split("\n")]
+        elif isinstance(value, str):
+            lines.append(f"{key}: {value}")
+        else:
+            dumped = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+            lines.append(f"{key}: {dumped}")
+    return "\n".join(lines)
 
 
 def describe_action(tool_name: str, tool_input: Mapping[str, Any]) -> str:
@@ -1040,8 +1275,9 @@ class PermissionGate:
     """Aplica la política a cada acción y pide aprobación cuando toca.
 
     La función de aprobación llega como parámetro porque depende de la interfaz: en
-    la CLI es un sí/no en la terminal, en Slack son botones. Las aprobaciones valen
-    para una sola acción; no se guardan.
+    la CLI es un sí/no en la terminal, en Slack son botones, y un trabajo sin nadie
+    delante usa `read_only_approver`. Las aprobaciones valen para una sola acción; no
+    se guardan.
     """
 
     def __init__(self, policy: Policy, approver: Approver, record: Recorder | None = None) -> None:
@@ -1087,6 +1323,10 @@ class PermissionGate:
         )
         try:
             response = await self._approver(request)
+        except asyncio.CancelledError:
+            # El motor retiró la pregunta (el trabajo se interrumpió): nadie respondió.
+            self._record("approval_cancelled", {"tool": tool_name, "action": action})
+            raise
         except Exception as error:  # noqa: BLE001 - si no se puede preguntar, no se ejecuta
             response = ApprovalResponse(False, f"No se pudo pedir la aprobación: {error}", "error")
         self._record(

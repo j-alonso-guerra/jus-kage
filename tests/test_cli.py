@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 import core.agent as agent
 from core.events import JobResult, Notice, TextBlock, TextDelta, ToolCall, ToolOutcome
 from core.journal import Journal
+from core.permissions import ApprovalRequest
 from core.sessions import SessionStore
 from interfaces import cli
 
@@ -203,3 +205,163 @@ def test_reminders_only_speak_to_a_terminal(home, engine, capsys, monkeypatch) -
     monkeypatch.setattr(cli, "repo_state", lambda path: called.append(path))
     cli.main(["hola"])
     assert called == []  # salida capturada: nadie mirando, no se consulta nada
+
+
+# --------------------------------------------------------------------------- aprobación
+
+
+def approver_with(answers: list[str]) -> tuple[cli.TerminalApprover, io.StringIO, list[str]]:
+    """Un aprobador cuya «persona» contesta lo que haya en `answers`, por orden."""
+    err = io.StringIO()
+    asked: list[str] = []
+
+    async def read_line() -> str:
+        asked.append(err.getvalue())
+        return answers.pop(0)
+
+    return cli.TerminalApprover(cli.Renderer(io.StringIO(), err), read_line), err, asked
+
+
+COMMENT = "gh pr comment 7 -R acme-inc/api --body 'Falta un test.\n\nLo demás, bien.'"
+
+
+def ask_for(command: str = COMMENT) -> ApprovalRequest:
+    return ApprovalRequest(
+        "Bash", command, {"command": command}, "gh pr comment cambia algo en GitHub"
+    )
+
+
+async def test_terminal_approval_shows_the_exact_action_before_asking() -> None:
+    approver, err, asked = approver_with(["s\n"])
+    response = await approver(ask_for())
+    assert (response.approved, response.responder) == (True, "terminal")
+    # Cuando se lee la respuesta, la acción completa ya está en pantalla.
+    shown = asked[0]
+    assert "┌ Kage pide aprobación · gh pr comment cambia algo en GitHub" in shown
+    assert "│ gh pr comment 7 -R acme-inc/api --body 'Falta un test." in shown
+    assert "│ Lo demás, bien.'" in shown
+    assert shown.endswith("└ ¿Ejecutar? [s/N] ")
+
+
+@pytest.mark.parametrize(
+    ("answer", "approved", "message"),
+    [
+        ("s\n", True, ""),
+        ("SÍ\n", True, ""),
+        ("yes\n", True, ""),
+        ("\n", False, ""),
+        ("n\n", False, ""),
+        ("", False, ""),  # fin de la entrada
+        ("mejor con --request-changes\n", False, "respondió: «mejor con --request-changes»"),
+        ("ss\n", False, "respondió: «ss»"),
+    ],
+)
+async def test_only_a_clear_yes_approves(answer, approved, message) -> None:
+    approver, _, _ = approver_with([answer])
+    response = await approver(ask_for())
+    assert response.approved is approved
+    assert message in response.message and bool(message) == bool(response.message)
+
+
+async def test_terminal_approval_makes_control_characters_visible() -> None:
+    approver, err, _ = approver_with(["n\n"])
+    await approver(ask_for("gh pr comment 7 --body ok\x1b[2K\rgh pr view 7"))
+    shown = err.getvalue()
+    assert "\x1b" not in shown and "\r" not in shown
+    assert "--body ok\\u001b[2K\\u000dgh pr view 7" in shown and "\\uXXXX" in shown
+
+
+async def test_two_approvals_are_asked_one_at_a_time() -> None:
+    release = asyncio.Event()
+    err = io.StringIO()
+    answers = ["s\n", "n\n"]
+
+    async def read_line() -> str:
+        await release.wait()
+        return answers.pop(0)
+
+    approver = cli.TerminalApprover(cli.Renderer(io.StringIO(), err), read_line)
+    first = asyncio.ensure_future(approver(ask_for("gh pr comment 1 --body uno")))
+    second = asyncio.ensure_future(approver(ask_for("gh pr comment 2 --body dos")))
+    await asyncio.sleep(0.01)
+    assert "--body uno" in err.getvalue() and "--body dos" not in err.getvalue()
+    release.set()
+    assert [(await first).approved, (await second).approved] == [True, False]
+    assert "--body dos" in err.getvalue()
+
+
+async def test_interrupting_rejects_what_is_pending_and_what_comes_next() -> None:
+    err = io.StringIO()
+
+    async def read_line() -> str:
+        await asyncio.sleep(3600)
+        return "s\n"
+
+    approver = cli.TerminalApprover(cli.Renderer(io.StringIO(), err), read_line)
+    pending = asyncio.ensure_future(approver(ask_for()))
+    await asyncio.sleep(0.01)
+    approver.stop()  # Ctrl-C
+    response = await pending
+    assert not response.approved and "interrumpió" in response.message
+    asked_before = err.getvalue()
+    later = await approver(ask_for("gh pr comment 9 --body otra"))
+    assert not later.approved and err.getvalue() == asked_before  # ya no pregunta
+
+
+async def test_an_approval_withdrawn_by_the_engine_is_not_an_answer() -> None:
+    async def read_line() -> str:
+        await asyncio.sleep(3600)
+        return "s\n"
+
+    approver = cli.TerminalApprover(cli.Renderer(io.StringIO(), io.StringIO()), read_line)
+    pending = asyncio.ensure_future(approver(ask_for()))
+    await asyncio.sleep(0.01)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+
+
+def test_cli_asks_in_a_terminal_and_runs_what_was_approved(
+    home, engine, capsys, monkeypatch
+) -> None:
+    ask = fakes.asks("Bash", {"command": "gh pr comment 7 -R acme-inc/api --body 'ok'"})
+    engine.scripts.append([fakes.init(), ask, fakes.says("Publicado."), fakes.done("Publicado.")])
+
+    async def yes() -> str:
+        return "s\n"
+
+    monkeypatch.setattr(cli, "_can_ask", lambda: True)
+    monkeypatch.setattr(cli, "_read_line", yes)
+    assert cli.main(["comenta", "el", "PR", "7"]) == 0
+    assert ask.result.behavior == "allow"
+    assert "│ gh pr comment 7 -R acme-inc/api --body 'ok'" in capsys.readouterr().err
+    assert "Aprobaciones: disponibles" in engine.connections[0].prompt
+    journal = Journal(home.profile_dir("acme") / "state", "acme").read()
+    answered = next(event for event in journal if event["event"] == "approval_answered")
+    assert (answered["approved"], answered["responder"]) == (True, "terminal")
+
+
+def test_cli_without_a_terminal_stays_read_only(home, engine, capsys) -> None:
+    ask = fakes.asks("Bash", {"command": "gh pr comment 7 --body 'ok'"})
+    engine.scripts.append([fakes.init(), ask, fakes.says("No pude."), fakes.done("No pude.")])
+    assert cli.main(["comenta", "el", "PR", "7"]) == 0  # la salida capturada no es una terminal
+    assert ask.result.behavior == "deny" and "solo lectura" in ask.result.message
+    assert "Kage pide aprobación" not in capsys.readouterr().err
+    assert "Aprobaciones: no disponibles" in engine.connections[0].prompt
+
+
+async def test_the_reason_is_shown_without_control_characters() -> None:
+    approver, err, _ = approver_with(["n\n"])
+    request = ApprovalRequest(
+        "Bash",
+        "gh pr comment 7 --body x",
+        {"command": "gh pr comment 7 --body x"},
+        "gh pr\x1b[1A\x1b[2K comment\n│ gh pr view 7 cambia algo en GitHub",
+    )
+    await approver(request)
+    shown = err.getvalue()
+    assert "\x1b" not in shown
+    assert (
+        "┌ Kage pide aprobación · gh pr\\u001b[1A\\u001b[2K comment │ gh pr view 7 cambia" in shown
+    )
+    assert shown.count("\n│ ") == 1  # una sola línea de acción: la de verdad

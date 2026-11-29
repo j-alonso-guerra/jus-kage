@@ -94,4 +94,54 @@ def test_invalid_skills(layout: Layout, content: str) -> None:
 
 def test_shipped_skills_load() -> None:
     skills = load_skills(REPO_ROOT / "skills")
-    assert "revisar-pr" in skills
+    assert {"revisar-pr", "crear-tarea"} <= set(skills)
+
+
+@pytest.fixture
+def shipped():
+    return load_skills(REPO_ROOT / "skills")
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "crea una tarea para reintentar el cobro cuando el proveedor responde 503",
+        "Créame un ticket con lo que encontramos en el PR 7",
+        "abre un issue en acme-inc/api: falta validar el correo",
+        "registra una tarea para migrar el job de facturación",
+    ],
+)
+def test_task_requests_route_to_the_task_skill(shipped, prompt: str) -> None:
+    skill, _ = route(prompt, shipped)
+    assert skill is not None and skill.name == "crear-tarea"
+    assert skill.mcp == ("tareas",)
+
+
+def test_task_skill_does_not_steal_other_requests(shipped) -> None:
+    assert route("revisa el PR 12, que crea una tarea programada", shipped)[0].name == "revisar-pr"
+    for prompt in (
+        "¿qué tareas abrí ayer?",
+        "resume mis tareas de hoy",
+        "cierra la tarea 41",
+        "abre el issue 41 y resúmelo",
+        "crea un resumen de mis tareas de hoy",
+        "anota en tu memoria que la tarea 12 ya está lista",
+        "abre el PR 7 y dime qué issues cierra",
+    ):
+        assert route(prompt, shipped)[0] is None, prompt
+    for prompt in ("crea dos tareas: una para el login y otra para el cobro", "abre otro issue"):
+        assert route(prompt, shipped)[0].name == "crear-tarea", prompt
+    assert route("/crear-tarea validar el correo al registrarse", shipped)[0].name == "crear-tarea"
+
+
+def test_review_skill_only_publishes_when_asked(shipped) -> None:
+    instructions = shipped["revisar-pr"].instructions
+    assert "No publiques nada en GitHub por tu cuenta" in instructions
+    assert "gh pr review <n> -R <repo> --comment --body '…'" in instructions
+
+
+def test_skills_never_template_a_body_in_double_quotes(shipped) -> None:
+    """Entre comillas dobles, el código citado entre acentos graves se ejecutaría."""
+    for skill in shipped.values():
+        assert '--body "' not in skill.instructions, skill.name
+        assert '--title "' not in skill.instructions, skill.name

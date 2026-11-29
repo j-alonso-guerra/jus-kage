@@ -4,8 +4,8 @@ Agente personal en Python sobre el [Claude Agent SDK](https://code.claude.com/do
 Tiene un núcleo que es tuyo y no cambia entre trabajos, y un perfil por empresa que se
 enchufa y se desenchufa. La especificación completa está en [PLAN.md](PLAN.md).
 
-**Estado: fase 2** (agente por CLI y por Slack, solo lectura). La escritura con aprobación
-y los disparadores son las fases 3 y 4 y todavía no existen.
+**Estado: fase 3** (agente por CLI y por Slack, con escritura bajo aprobación). Los
+disparadores, el servicio y los flujos completos son la fase 4 y todavía no existen.
 
 ## Uso
 
@@ -28,6 +28,9 @@ Dentro del chat: `/modelo <nombre>` cambia el modelo y `salir` termina. Ctrl-C i
 trabajo en curso sin cerrar el chat. Una orden que empieza con `/revisar-pr` usa esa skill
 aunque no coincida con sus disparadores.
 
+Cuando una acción escribe fuera de la memoria (comentar un PR, crear una tarea), Kage muestra
+la acción exacta y espera un sí o un no. Lo cuenta la sección [Permisos](#permisos).
+
 ## Instalación
 
 ```bash
@@ -48,7 +51,7 @@ kage/
 ├─ kage.local.yaml        lo mismo, para esta máquina (no se versiona)
 ├─ core/                  no sabe nada de ninguna empresa
 │  ├─ agent.py            único archivo que importa el Agent SDK
-│  ├─ permissions.py      los tres niveles de permiso y el callback de aprobación
+│  ├─ permissions.py      los tres niveles de permiso y la puerta de aprobación
 │  ├─ sessions.py         nombre o hilo de Slack ↔ session_id, por perfil
 │  ├─ profile.py          carga y valida un perfil
 │  ├─ skills.py           carga las skills y decide cuál aplica a una orden
@@ -58,7 +61,7 @@ kage/
 │  ├─ updates.py          recordatorios: cambios entre máquinas y pendientes
 │  ├─ events.py           tipos propios: pedido, eventos y resultado de un trabajo
 │  └─ memory/             memoria personal (Markdown)
-├─ skills/revisar-pr/     instrucciones de la skill
+├─ skills/                revisar-pr y crear-tarea: instrucciones de cada skill
 ├─ interfaces/
 │  ├─ cli.py              la CLI (triggers.py llega en la fase 4)
 │  └─ slack_app.py        la app de Slack: Bolt en Socket Mode
@@ -94,9 +97,43 @@ Cada una tiene un test que falla si se rompe (`tests/test_architecture.py` y vec
 | Con aprobación | Todo lo que escribe fuera de la memoria | Callback `can_use_tool` → función de aprobación |
 | Nunca | Fusionar, desplegar, borrar ramas o datos, producción | `disallowed_tools` más un hook que corre antes de cada acción |
 
-Hasta la fase 2 la función de aprobación es `read_only_approver`, que rechaza todo: nada que
-escriba se ejecuta, salvo la memoria. Vale igual en la CLI y en Slack. La fase 3 solo cambia esa función (sí/no en la CLI,
-botones en Slack).
+### Aprobaciones
+
+Ninguna acción de nivel «con aprobación» se ejecuta sin que la persona haya visto la acción
+exacta: el comando completo, o la herramienta con cada uno de sus argumentos.
+
+- **En la terminal.** Kage muestra la acción y pregunta `¿Ejecutar? [s/N]`. Solo `s`, `sí`,
+  `y` o `yes` aprueban. Cualquier otra cosa rechaza, y si escribes algo más («mejor como
+  comentario») le llega al agente como el motivo. Lo que hubieras tecleado antes de ver la
+  pregunta se descarta.
+- **En Slack.** Quien dio la orden recibe la acción con los botones **Aprobar** y
+  **Rechazar**, y solo esa persona puede pulsarlos. En un mensaje directo llegan al mismo
+  hilo. Si la orden se dio en un canal, llegan por mensaje directo, para que lo que se va a
+  ejecutar no quede publicado en el canal. Sin respuesta en `slack.approval_timeout_minutes`
+  (30 por defecto), la acción se da por rechazada.
+- **Sin nadie delante** (una tubería, un cron, una evaluación) no hay a quién preguntar:
+  esas acciones se rechazan y el agente entrega el comando para que lo ejecutes tú.
+
+Detalles que sostienen la regla:
+
+- Los caracteres de control, los de ancho cero y los que invierten la dirección del texto se
+  muestran como `\uXXXX`. En una terminal podrían borrar o tapar parte de un comando.
+- Una acción que no cabe entera en un mensaje de Slack (9 000 caracteres) se rechaza sin
+  preguntar, y el agente tiene que acortarla o dividirla.
+- Una aprobación vale para una acción y no se recuerda. Un botón ya usado, caducado o de un
+  proceso anterior no aprueba nada.
+- Si un comando lleva algo que el shell ejecutaría o expandiría por su cuenta (`$(…)`,
+  acentos graves o variables fuera de comillas simples), el motivo de la aprobación lo
+  avisa: lo que corre puede no ser lo que se lee. Por eso el agente escribe el texto de
+  los comentarios entre comillas simples.
+- Lo prohibido lo es por cualquier camino. `gh pr merge` no se ejecuta nunca, y tampoco
+  `gh api …/merge`, `gh workflow run`, `gh release create` ni nada que cambie la
+  configuración o las credenciales de `gh` (`gh alias`, `gh extension`, `gh auth`,
+  `gh secret`…).
+- Lo que está en `permissions.allow` del perfil es de nivel libre y **no** pregunta: no
+  pongas ahí nada que escriba.
+- Cada petición y su respuesta quedan en el registro del perfil, con la acción y quién
+  respondió.
 
 Además de los tres niveles:
 
@@ -108,8 +145,8 @@ Además de los tres niveles:
   `CLAUDE.md`, ni los servidores MCP de Claude Code.
 
 Bash no corre en un sandbox del sistema operativo. La política analiza el texto de cada
-comando, y lo que no entiende pide aprobación. Es una barrera razonable para un agente que
-solo lee, no un aislamiento fuerte.
+comando, y lo que no entiende pide aprobación. Es una barrera razonable, no un aislamiento
+fuerte: lo que apruebas se ejecuta con tus credenciales.
 
 ## Perfiles
 
@@ -161,7 +198,9 @@ automático es la fase 4).
   simultáneos entre todos los hilos; los demás esperan en cola.
 - **Qué se publica.** Solo la respuesta del agente y un contador de pasos mientras trabaja.
   Los comandos, las rutas, el costo, el modelo y los avisos de configuración no salen a
-  Slack: quedan en la terminal de `kage slack` y en `state/journal.jsonl`.
+  Slack: quedan en la terminal de `kage slack` y en `state/journal.jsonl`. La excepción es
+  la acción que pide tu aprobación, que te llega solo a ti.
+- **Aprobaciones.** Con botones, como cuenta la sección [Permisos](#aprobaciones).
 - **Skills.** Funcionan los disparadores (`revisa el PR …`). Slack se queda con los mensajes
   que empiezan con `/`, así que la forma explícita va después de la mención:
   `@kage /revisar-pr 7`.
@@ -171,7 +210,9 @@ automático es la fase 4).
 1. Crea la app en <https://api.slack.com/apps> con [docs/slack-manifest.yaml](docs/slack-manifest.yaml)
    (*Create New App → From a manifest*). Si ya tienes una, compárala con ese archivo: necesita
    Socket Mode, los permisos `app_mentions:read`, `chat:write` e `im:history`, los eventos
-   `app_mention` y `message.im`, y la pestaña de mensajes de App Home activada.
+   `app_mention` y `message.im`, la pestaña de mensajes de App Home activada e
+   *Interactivity & Shortcuts* activado (sin eso los botones de aprobación no responden;
+   con Socket Mode no pide ninguna URL).
 2. *Basic Information → App-Level Tokens → Generate*, con el permiso `connections:write`.
    Ese token (`xapp-…`) es `SLACK_APP_TOKEN`.
 3. *Install App → Install to Workspace*. El *Bot User OAuth Token* (`xoxb-…`) es

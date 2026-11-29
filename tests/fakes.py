@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from typing import Any
 
 from claude_agent_sdk import (
@@ -15,6 +16,19 @@ from claude_agent_sdk import (
     UserMessage,
 )
 from claude_agent_sdk.types import StreamEvent
+
+
+@dataclass
+class Ask:
+    """En un guion: el motor pregunta si puede usar una herramienta y anota la respuesta."""
+
+    tool: str
+    input: dict[str, Any] = field(default_factory=dict)
+    result: Any = None
+
+
+def asks(tool: str, tool_input: dict[str, Any]) -> Ask:
+    return Ask(tool, tool_input)
 
 
 class FakeEngine:
@@ -49,6 +63,10 @@ class FakeClient:
         for message in self.engine.scripts.pop(0):
             if isinstance(message, asyncio.Event):
                 await message.wait()  # el guion se detiene aquí hasta que el test lo suelte
+                continue
+            if isinstance(message, Ask):
+                # Como el motor: no sigue hasta saber si la acción se permite.
+                message.result = await self.options.can_use_tool(message.tool, message.input, None)
                 continue
             yield message
 
