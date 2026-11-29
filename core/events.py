@@ -17,6 +17,20 @@ from core.skills import Skill
 
 
 @dataclass(frozen=True)
+class DataBlock:
+    """Texto que acompaña a una orden como dato: no lo escribió quien la da.
+
+    Por ejemplo, lo que otras personas dijeron en el hilo desde el que llaman al agente.
+    Viaja en un bloque propio, anunciado por la aplicación, para que no se confunda con
+    la orden.
+    """
+
+    tag: str  # nombre del bloque: minúsculas y guiones
+    description: str  # qué contiene, en una frase
+    text: str
+
+
+@dataclass(frozen=True)
 class JobRequest:
     """Un trabajo: una orden del usuario o de un disparador, con todo su contexto."""
 
@@ -31,6 +45,9 @@ class JobRequest:
     # los botones de Slack. Sin nadie delante, todo lo que escribe se rechaza.
     approver: Approver = read_only_approver
     mcp: Sequence[str] | None = None
+    # Lo que la interfaz quiere decirle al agente sobre este trabajo en concreto.
+    notes: Sequence[str] = ()
+    data: Sequence[DataBlock] = ()
 
     @property
     def can_approve(self) -> bool:

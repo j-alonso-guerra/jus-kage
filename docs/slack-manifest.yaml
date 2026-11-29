@@ -3,6 +3,11 @@
 # App nueva:      https://api.slack.com/apps → Create New App → From a manifest → pega esto.
 # App existente:  en la app → App Manifest, y compara: hacen falta Socket Mode, los tres
 #                 permisos del bot, los dos eventos, la pestaña de mensajes e Interactivity.
+#
+# Lo marcado como opcional sirve para que, en un canal, Kage lea el hilo desde el que lo
+# llaman y lo siga sin que haya que mencionarlo en cada mensaje. Con esos eventos la app
+# recibe todos los mensajes de los canales donde está; Kage solo atiende las respuestas en
+# hilos donde ya participa, de quien puede darle órdenes. Si no lo quieres, quita esas líneas.
 display_information:
   name: Kage
   description: Agente personal
@@ -21,11 +26,16 @@ oauth_config:
       - app_mentions:read   # recibir las menciones en canales
       - chat:write          # responder
       - im:history          # recibir los mensajes directos
+      - channels:history    # opcional: leer y seguir hilos en canales públicos
+      - groups:history      # opcional: lo mismo en canales privados
+      - users:read          # opcional: poner nombre a quien habló en el hilo
 settings:
   event_subscriptions:
     bot_events:
       - app_mention
       - message.im
+      - message.channels    # opcional: seguir hilos sin mención en canales públicos
+      - message.groups      # opcional: lo mismo en canales privados
   # Sin esto, los botones Aprobar y Rechazar no responden. Con Socket Mode no pide URL.
   interactivity:
     is_enabled: true

@@ -212,6 +212,8 @@ def plan_job(
             now=now or dt.datetime.now().astimezone(),
             can_approve=request.can_approve,
             owner=owner_name(request.settings),
+            notes=request.notes,
+            data=request.data,
         ),
         policy=policy,
         resume=resume,

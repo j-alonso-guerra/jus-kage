@@ -205,8 +205,21 @@ está el [servicio](#servicio).
   deja pasar a nadie. A quien no está en ella le contesta una vez con su ID, para que sea
   fácil añadirlo.
 - **Qué escucha.** Menciones en los canales donde esté invitado (`@kage revisa el PR 7`) y
-  mensajes directos. En un canal hay que mencionarlo en cada mensaje, también dentro del
-  hilo; en un mensaje directo no.
+  mensajes directos.
+- **Sabe de qué se hablaba.** Si lo llaman dentro de un hilo que ya venía de antes
+  («@kage ¿qué opinas?»), lee lo que se dijo y lo recibe como dato, en un bloque aparte: le
+  sirve para entender la pregunta, y nada de lo que otros escribieron ahí es una orden.
+  Cada línea lleva una marca que pone Kage (tú, quien te escribe ahora, otra persona, un
+  bot), porque el nombre se lo elige cada cual. También ve lo que se dijo mientras él
+  estaba trabajando en lo anterior.
+- **Sigue sus hilos sin mención.** En un canal, una vez que participa en un hilo, quien
+  puede darle órdenes ya no tiene que mencionarlo en cada mensaje. El agente decide si
+  va con él: si le hablas a otra persona, no contesta ni deja rastro. Sin mención no lanza
+  skills por parecido (hace falta mencionarlo o escribir `/skill`), y un `cancelar` solo
+  cuenta si hay un trabajo que interrumpir. Los hilos donde no participa y la gente que no
+  está en `slack.allowed_users` no le conciernen. Se apaga con
+  `slack.follow_threads: false`. Estas dos cosas piden permisos opcionales en la app (ver
+  abajo); sin ellos, en un canal hay que mencionarlo cada vez.
 - **Un hilo es una sesión.** Contesta siempre en un hilo. Responder dentro de ese hilo
   retoma la conversación con su contexto, aunque el proceso se haya reiniciado. Un mensaje
   nuevo fuera del hilo empieza otra sesión. Aparecen en `kage sesiones` como
@@ -232,7 +245,11 @@ está el [servicio](#servicio).
    Socket Mode, los permisos `app_mentions:read`, `chat:write` e `im:history`, los eventos
    `app_mention` y `message.im`, la pestaña de mensajes de App Home activada e
    *Interactivity & Shortcuts* activado (sin eso los botones de aprobación no responden;
-   con Socket Mode no pide ninguna URL).
+   con Socket Mode no pide ninguna URL). Opcionales, para leer y seguir hilos en canales:
+   los permisos `channels:history`, `groups:history` y `users:read`, y los eventos
+   `message.channels` y `message.groups`. Con esos eventos Slack le entrega a la app todos
+   los mensajes de los canales donde está el bot; Kage descarta sin mirar los que no son
+   respuestas en un hilo suyo.
 2. *Basic Information → App-Level Tokens → Generate*, con el permiso `connections:write`.
    Ese token (`xapp-…`) es `SLACK_APP_TOKEN`.
 3. *Install App → Install to Workspace*. El *Bot User OAuth Token* (`xoxb-…`) es
@@ -246,7 +263,8 @@ está el [servicio](#servicio).
    ```
 
 6. `kage --profile <perfil> slack --probar` comprueba los tokens, los permisos del bot, la
-   conexión de Socket Mode y la lista de usuarios.
+   conexión de Socket Mode y la lista de usuarios. Los permisos opcionales que falten salen
+   marcados con `·` y no cuentan como error.
 7. `kage --profile <perfil> slack` y escríbele al bot por mensaje directo.
 
 ## Talleres: de una tarea a un PR

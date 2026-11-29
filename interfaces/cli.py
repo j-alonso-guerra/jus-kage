@@ -621,8 +621,9 @@ def _slack(ctx: _Context, check_only: bool) -> int:
             checks = asyncio.run(slack_app.diagnose(profile))
             print(f"Slack · perfil {profile.name}\n")
             for check in checks:
-                print(f"  {'✓' if check.ok else '✗'} {check.text}")
-            failed = sum(not check.ok for check in checks)
+                mark = "✓" if check.ok else ("✗" if check.required else "·")
+                print(f"  {mark} {check.text}")
+            failed = sum(not check.ok and check.required for check in checks)
             if failed:
                 print(f"\n{failed} por corregir.")
                 return 1

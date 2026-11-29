@@ -78,6 +78,7 @@ slack:
   allowed_users: []       # IDs de miembro (U012AB3CD). Vacío: nadie.
   # max_jobs: 2           # trabajos a la vez entre todos los hilos
   # approval_timeout_minutes: 30   # lo que espera una aprobación antes de darse por rechazada
+  # follow_threads: true           # seguir sin mención los hilos de canal donde ya participa
 
 # Disparadores (opcional): trabajos que Kage lanza solo mientras `kage slack` está encendido.
 # El resultado llega por mensaje directo de Slack. Estado: `kage disparadores`.

@@ -8,6 +8,11 @@ perfil lista en `slack.allowed_users`. Un hilo es una sesión: la primera orden 
 hilo y cada respuesta dentro de él retoma la misma conversación, también después de
 reiniciar el proceso. En un hilo corre un trabajo a la vez.
 
+Cuando lo llaman dentro de un hilo que ya venía de antes, lee lo que se dijo y se lo
+pasa al agente como dato. Y si la app recibe los mensajes de los canales, sigue sin
+mención los hilos donde ya participa: el agente decide si el mensaje va con él y, si no,
+no se publica nada.
+
 Cuando una acción escribe fuera de la memoria, quien dio la orden recibe la acción
 exacta con dos botones, Aprobar y Rechazar. Si la orden se dio en un canal, la
 pregunta llega por mensaje directo: lo que se va a ejecutar no se publica en el canal.
@@ -25,13 +30,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime as dt
 import functools
 import logging
 import re
 import secrets
 import signal
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -45,11 +51,11 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 from core.agent import Job
 from core.config import Layout, Settings
-from core.events import JobRequest, JobResult, Notice, ToolCall
+from core.events import DataBlock, JobRequest, JobResult, Notice, ToolCall
 from core.permissions import ApprovalRequest, ApprovalResponse, approval_reason, approval_text
 from core.profile import LoadedProfile
 from core.prompt import owner_name
-from core.sessions import SessionStore, thread_key
+from core.sessions import SessionError, SessionStore, thread_key
 from core.skills import Skill, route
 from interfaces.triggers import Deliver, Delivery, Triggers
 
@@ -57,7 +63,29 @@ BOT_TOKEN_VAR = "SLACK_BOT_TOKEN"
 APP_TOKEN_VAR = "SLACK_APP_TOKEN"
 # Permisos del bot sin los que la app no puede escuchar ni responder.
 REQUIRED_SCOPES = ("app_mentions:read", "chat:write", "im:history")
+# Permisos que amplían lo que puede hacer en un canal. Sin ellos, eso no está y nada más.
+OPTIONAL_SCOPES = {
+    "channels:history": "leer el hilo desde el que lo llaman y seguirlo sin mención",
+    "groups:history": "lo mismo en canales privados",
+    "users:read": "poner nombre a quien habló en el hilo",
+}
 CANCEL_WORDS = frozenset({"cancelar", "cancela", "detente", "para", "stop"})
+# Sin mención, «para» puede ir con otra persona del hilo: ahí no cuenta.
+QUIET_CANCEL_WORDS = CANCEL_WORDS - {"para"}
+# Lo que responde el agente cuando un mensaje sin mención no iba con él.
+SILENCE = "[silencio]"
+THREAD_TAG = "hilo-de-slack"
+THREAD_MESSAGES = 30  # mensajes anteriores del hilo que se le pasan al agente, como mucho
+THREAD_CHARS = 6_000
+THREAD_PAGE = 1000  # mensajes por página: el máximo que da Slack
+THREAD_PAGES = 15  # páginas que se leen de un hilo, como mucho
+THREADS_TRACKED = 2000  # hilos de los que se recuerda hasta dónde leyó el agente
+_UNMENTIONED = (
+    "Este mensaje llegó sin mencionarte, en un hilo de Slack en el que ya participas. Si va "
+    "contigo, o continúa lo que estabas haciendo, responde como siempre. Si {owner} le está "
+    "hablando a otra persona, responde únicamente `{silence}`, sin nada más: la aplicación "
+    "no publicará nada."
+)
 
 # Un bloque `markdown` admite 12 000 caracteres por mensaje.
 MARKDOWN_LIMIT = 10_000
@@ -327,6 +355,8 @@ class Incoming:
     ts: str
     thread_ts: str
     is_dm: bool
+    # Falso cuando es una respuesta en un hilo de canal que no menciona al bot.
+    mentioned: bool = True
 
     @property
     def in_thread(self) -> bool:
@@ -337,14 +367,21 @@ class Incoming:
 def parse_event(event: Mapping[str, Any], bot_user_id: str) -> Incoming | None:
     """Convierte un evento de Slack en un mensaje para el agente, o lo descarta.
 
-    Valen las menciones (`app_mention`) y los mensajes directos (`message` con
-    `channel_type: im`). Se descartan los mensajes de bots, las ediciones y los
-    borrados. De un mensaje con archivos solo se usa el texto.
+    Valen las menciones (`app_mention`), los mensajes directos (`message` con
+    `channel_type: im`) y, sin mención, las respuestas dentro de un hilo de canal: esas
+    solo se atienden si el agente ya participa en el hilo. Se descartan los mensajes de
+    bots, las ediciones y los borrados. De un mensaje con archivos solo se usa el texto.
     """
     kind = event.get("type")
     is_dm = kind == "message" and event.get("channel_type") == "im"
-    if kind != "app_mention" and not is_dm:
+    in_channel = kind == "message" and event.get("channel_type") in ("channel", "group", "mpim")
+    if kind != "app_mention" and not is_dm and not in_channel:
         return None
+    if in_channel:
+        reply = event.get("thread_ts") and event.get("thread_ts") != event.get("ts")
+        # Un mensaje que menciona al bot llega además como `app_mention`: va por ahí.
+        if not reply or f"<@{bot_user_id}>" in str(event.get("text") or ""):
+            return None
     # `thread_broadcast`: una respuesta en un hilo con «enviar también al canal».
     if event.get("subtype") not in (None, "file_share", "thread_broadcast"):
         return None
@@ -358,7 +395,20 @@ def parse_event(event: Mapping[str, Any], bot_user_id: str) -> Incoming | None:
         ts=str(ts),
         thread_ts=str(event.get("thread_ts") or ts),
         is_dm=is_dm,
+        mentioned=not in_channel,
     )
+
+
+def _label(name: str) -> str:
+    """Un nombre de Slack reducido a letras, cifras y poco más.
+
+    Cada cual elige el suyo: sin signos no puede imitar las marcas que pone la aplicación.
+    """
+    return " ".join(re.sub(r"[^\w .'’-]", "", name).split())[:40]
+
+
+def _is_silence(text: str) -> bool:
+    return text.strip().strip("`*_ .").casefold() == SILENCE
 
 
 # ----------------------------------------------------------------------------- bot
@@ -558,6 +608,12 @@ class SlackBot:
         self.client = client
         self.bot_user_id = bot_user_id
         self._allowed = frozenset(profile.config.slack.allowed_users)
+        self._follow_threads = profile.config.slack.follow_threads
+        self._sessions = SessionStore(profile.state_dir, profile.name)
+        self._names: dict[str, str] = {}
+        self._warned: set[str] = set()
+        # Hasta qué mensaje de cada hilo vio ya el agente (el `ts` de Slack).
+        self._read_until: OrderedDict[str, str] = OrderedDict()
         self._slots = asyncio.Semaphore(profile.config.slack.max_jobs)
         self._running: dict[str, _Running] = {}
         self._approvals: dict[str, _Approval] = {}
@@ -580,7 +636,11 @@ class SlackBot:
     async def handle(self, event: Mapping[str, Any]) -> None:
         """Atiende un evento. Vuelve enseguida: el trabajo sigue en una tarea aparte."""
         incoming = parse_event(event, self.bot_user_id)
-        if incoming is None or self._duplicate(incoming):
+        if incoming is None:
+            return
+        if not incoming.mentioned and not self._follows(incoming):
+            return  # una conversación ajena: ni se registra ni se contesta
+        if self._duplicate(incoming):
             return
         if self._closing:
             log.info("mensaje de %s ignorado: Kage se está cerrando", incoming.user)
@@ -589,25 +649,48 @@ class SlackBot:
             await self._reject(incoming)
             return
         if not incoming.text:
-            await self._say(incoming, "Dime qué necesitas en el mismo mensaje.")
+            if incoming.mentioned:
+                await self._say(incoming, "Dime qué necesitas en el mismo mensaje.")
             return
 
         key = thread_key(incoming.channel, incoming.thread_ts)
         running = self._running.get(key)
-        if incoming.text.lower().strip(" .!") in CANCEL_WORDS:
-            await self._cancel(incoming, key, running)
+        word = incoming.text.lower().strip(" .!")
+        if word in CANCEL_WORDS:
+            if incoming.mentioned:
+                await self._cancel(incoming, key, running)
+            elif running is not None and word in QUIET_CANCEL_WORDS:
+                # Sin mención solo cuenta si hay algo que interrumpir.
+                await self._cancel(incoming, key, running)
             return
         if running is not None:
-            await self._say(
-                incoming,
-                "Sigo con el trabajo anterior de este hilo. Espera a que termine o escribe "
-                "`cancelar`.",
-            )
+            if incoming.mentioned:
+                await self._say(
+                    incoming,
+                    "Sigo con el trabajo anterior de este hilo. Espera a que termine o "
+                    "escribe `cancelar`.",
+                )
             return
 
         # Se anota antes de ceder el control: dos mensajes seguidos no abren dos trabajos.
         running = self._running[key] = _Running()
         self._spawn(self._work(incoming, key, running))
+
+    def _follows(self, incoming: Incoming) -> bool:
+        """Si un mensaje sin mención, en un hilo de canal, puede ir con el agente.
+
+        Solo en hilos donde ya participa (tienen sesión o un trabajo en curso) y solo de
+        quien puede darle órdenes. Lo demás que pasa en el canal no es asunto suyo.
+        """
+        if not self._follow_threads or incoming.user not in self._allowed:
+            return False
+        key = thread_key(incoming.channel, incoming.thread_ts)
+        if key in self._running:
+            return True
+        try:
+            return self._sessions.get(key) is not None
+        except SessionError:
+            return False
 
     def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
         """Lanza una tarea que `drain()` sabe esperar."""
@@ -685,23 +768,22 @@ class SlackBot:
                 # mirar y tomar, y lo que dice el mensaje es lo que pasa.
                 await self._slots.acquire()
                 running.held = True
-            posted = await self.client.chat_postMessage(
-                channel=incoming.channel, thread_ts=incoming.thread_ts, text=progress.text()
-            )
-            progress.ts = posted["ts"]
+            if incoming.mentioned:
+                await self._edit(incoming, progress, text=progress.text())
+            # Sin mención no se anuncia nada todavía: puede que el mensaje no vaya con él.
             if not running.held:
                 await self._slots.acquire()
                 running.held = True
                 progress.header = "⏳ Trabajando…"
-                if not running.cancelled:
+                if not running.cancelled and progress.ts is not None:
                     await self._edit(incoming, progress, text=progress.text(), quiet=True)
             if running.cancelled:
-                await self._edit(incoming, progress, text="Cancelado antes de empezar.")
+                await self._cancelled_early(incoming, progress)
                 return
             await self._run(incoming, key, running, progress)
         except asyncio.CancelledError:
             # Kage se cierra y este trabajo no terminó a tiempo.
-            if not progress.answered:
+            if not progress.answered and (incoming.mentioned or progress.ts is not None):
                 with contextlib.suppress(Exception):
                     await self._edit(
                         incoming,
@@ -712,7 +794,7 @@ class SlackBot:
             raise
         except Exception:  # noqa: BLE001 - un trabajo roto no tumba el proceso
             log.exception("falló el trabajo del hilo %s", key)
-            if not progress.answered:
+            if not progress.answered and (incoming.mentioned or progress.ts is not None):
                 # Nunca encima de una respuesta que ya se publicó.
                 text = (
                     "No pude publicar la respuesta. Pídeme en este hilo que la repita."
@@ -727,10 +809,30 @@ class SlackBot:
                 self._slots.release()
             self._running.pop(key, None)
 
+    async def _cancelled_early(self, incoming: Incoming, progress: _Progress) -> None:
+        """Avisa de que el trabajo no llegó a empezar, si alguien esperaba una respuesta."""
+        if incoming.mentioned or progress.ts is not None:
+            await self._edit(incoming, progress, text="Cancelado antes de empezar.")
+
     async def _run(
         self, incoming: Incoming, key: str, running: _Running, progress: _Progress
     ) -> None:
-        skill, text = route(incoming.text, self.skills)
+        if incoming.mentioned or incoming.text.lstrip().startswith("/"):
+            skill, text = route(incoming.text, self.skills)
+        else:
+            # Sin mención todavía no se sabe si el mensaje va con él: una frase dicha a
+            # otra persona no lanza una skill por parecerse a su disparador.
+            skill, text = None, incoming.text.strip()
+        context = await self._thread_context(incoming, key)
+        if running.cancelled:
+            # Lo cancelaron, o Kage se está cerrando, mientras leía el hilo.
+            await self._cancelled_early(incoming, progress)
+            return
+        self._read_until[key] = incoming.ts
+        self._read_until.move_to_end(key)
+        while len(self._read_until) > THREADS_TRACKED:
+            self._read_until.popitem(last=False)
+        owner = owner_name(self.settings)
         request = JobRequest(
             prompt=text,
             profile=self.profile,
@@ -739,6 +841,10 @@ class SlackBot:
             interface="slack",
             skill=skill,
             approver=functools.partial(self._ask, incoming, key, progress),
+            notes=()
+            if incoming.mentioned
+            else (_UNMENTIONED.format(owner=owner, silence=SILENCE),),
+            data=(context,) if context is not None else (),
         )
         job = running.job = Job(request, key)
         job.journal(
@@ -748,6 +854,8 @@ class SlackBot:
                 "channel": incoming.channel,
                 "thread_ts": incoming.thread_ts,
                 "ts": incoming.ts,
+                "mentioned": incoming.mentioned,
+                "thread_context": bool(context),
             },
         )
         log.info(
@@ -760,7 +868,10 @@ class SlackBot:
         async for event in job.stream():
             if isinstance(event, ToolCall):
                 progress.steps += 1
-                if self._clock() - progress.updated >= self._progress_interval:
+                # Sin mención, el aviso sale con el primer paso: ya está claro que trabaja.
+                # Si ese aviso no se pudo publicar, se reintenta al ritmo de los demás.
+                late = progress.ts is None and progress.steps == 1
+                if late or self._clock() - progress.updated >= self._progress_interval:
                     progress.updated = self._clock()
                     await self._edit(incoming, progress, text=progress.text(), quiet=True)
             elif isinstance(event, Notice):
@@ -772,7 +883,131 @@ class SlackBot:
         log.info("trabajo %s · %s", job.plan.job_id, _footer(result))
         if not result.ok and result.error:
             log.error("trabajo %s · %s", job.plan.job_id, result.error)
+        if not incoming.mentioned and result.ok and _is_silence(result.text):
+            # El mensaje no iba con él: en el hilo no queda rastro.
+            log.info("trabajo %s · el mensaje no era para Kage", job.plan.job_id)
+            progress.answered = True
+            if progress.ts is not None:
+                try:
+                    await self.client.chat_delete(channel=incoming.channel, ts=progress.ts)
+                except SLACK_ERRORS as error:
+                    # Que no quede un «Trabajando…» para siempre en una conversación ajena.
+                    log.warning("no se pudo retirar el aviso de avance: %s", error)
+                    await self._edit(incoming, progress, text="(Nada que añadir.)", quiet=True)
+            return
+        if not incoming.mentioned and not result.ok and progress.ts is None:
+            # No llegó a decir nada, y el mensaje quizá ni era para él: un trabajo que no
+            # terminó se queda en el registro, no en una conversación de otros.
+            log.warning("trabajo %s · sin mención y sin terminar: no se publica", job.plan.job_id)
+            progress.answered = True
+            return
         await self._answer(incoming, progress, result, job)
+
+    async def _thread_context(self, incoming: Incoming, key: str) -> DataBlock | None:
+        """Lo que se dijo en el hilo antes de este mensaje y el agente todavía no vio.
+
+        Son palabras de otras personas: viajan como dato, no como parte de la orden.
+        """
+        if not incoming.in_thread:
+            return None
+        session = self._sessions.get(key)
+        # Lo último que vio es el mensaje con el que empezó su trabajo anterior: lo que se
+        # escribió mientras trabajaba también es nuevo para él. Tras un reinicio solo queda
+        # la hora de la sesión, que es cuando terminó.
+        seen = self._read_until.get(key, "")
+        if not seen and session is not None:
+            seen = f"{dt.datetime.fromisoformat(session.updated).timestamp():.6f}"
+        query: dict[str, Any] = {
+            "channel": incoming.channel,
+            "ts": incoming.thread_ts,
+            "latest": incoming.ts,
+            "inclusive": False,
+            "limit": THREAD_PAGE,
+        }
+        if seen:
+            query["oldest"] = seen
+        # Slack entrega el hilo por páginas y empezando por lo más antiguo: se avanza hasta
+        # el final, que es donde está lo que se acaba de decir, guardando solo la cola.
+        recent: deque[dict[str, Any]] = deque(maxlen=THREAD_MESSAGES * 4)
+        complete = False
+        try:
+            for _ in range(THREAD_PAGES):
+                response = await self.client.conversations_replies(**query)
+                recent.extend(response.get("messages") or [])
+                cursor = (response.get("response_metadata") or {}).get("next_cursor")
+                if not cursor:
+                    complete = True
+                    break
+                query["cursor"] = cursor
+        except Exception as error:  # noqa: BLE001 - es un extra: sin él, el trabajo sigue
+            self._warn_once("hilo", f"no se pudo leer el hilo ({_failure(error)})")
+            return None
+        since = float(seen) if seen else 0.0
+        lines: list[str] = []
+        for message in recent:
+            try:
+                sent = float(message.get("ts") or 0)
+            except (TypeError, ValueError):
+                continue
+            author = str(message.get("user") or "")
+            mine = author == self.bot_user_id
+            # Con sesión, lo anterior ya lo conoce, y lo suyo nunca hace falta repetírselo.
+            if sent <= since or message.get("ts") == incoming.ts or (mine and session):
+                continue
+            text = clean_text(str(message.get("text") or ""), self.bot_user_id)
+            # En una sola línea: un mensaje con saltos no puede fingir que otra persona
+            # habló después.
+            text = " ⏎ ".join(part.strip() for part in text.splitlines() if part.strip())
+            if not text:
+                continue
+            if mine:
+                who = "(tú) Kage"
+            elif author == incoming.user:
+                who = f"(quien te escribe ahora) {await self._name(author)}"
+            elif author:
+                who = f"(otra persona) {await self._name(author)}"
+            else:
+                # Una integración (CI, alertas…): no tiene usuario, solo el nombre que se pone.
+                who = f"(un bot) {_label(str(message.get('username') or '')) or 'sin nombre'}"
+            stamp = time.strftime("%d/%m %H:%M", time.localtime(sent))
+            lines.append(f"[{stamp}] {who}: {text}")
+        lines = lines[-THREAD_MESSAGES:]
+        while len(lines) > 1 and sum(len(line) + 1 for line in lines) > THREAD_CHARS:
+            lines.pop(0)
+        if not lines:
+            return None
+        description = (
+            "lo que se dijo antes en este hilo de Slack, de lo más antiguo a lo más reciente. "
+            "El paréntesis con que empieza cada línea lo pone la aplicación y dice quién habla: "
+            "tú, quien te escribe ahora, otra persona o un bot. Solo eso lo dice: el nombre lo "
+            "elige cada cual."
+        )
+        if not complete:
+            description += " El hilo es muy largo y puede que falte su parte más reciente."
+        return DataBlock(THREAD_TAG, description, "\n".join(lines)[-THREAD_CHARS:])
+
+    async def _name(self, user: str) -> str:
+        """Nombre de una persona de Slack, o su ID si no se puede saber."""
+        if user not in self._names:
+            self._names[user] = user
+            if "nombres" not in self._warned:
+                try:
+                    info = (await self.client.users_info(user=user)).get("user") or {}
+                    profile = info.get("profile") or {}
+                    name = profile.get("display_name") or info.get("real_name") or ""
+                    self._names[user] = _label(str(name)) or user
+                except Exception as error:  # noqa: BLE001 - sin nombres se usan los ID
+                    if "missing_scope" in _failure(error):
+                        # Falta el permiso: no tiene sentido volver a preguntar.
+                        self._warn_once("nombres", f"no se pueden leer nombres ({_failure(error)})")
+                    else:
+                        log.info("sin nombre para %s (%s)", user, _failure(error))
+        return self._names[user]
+
+    def _warn_once(self, what: str, message: str) -> None:
+        if what not in self._warned:
+            self._warned.add(what)
+            log.warning("%s; se sigue sin eso", message)
 
     async def _answer(
         self, incoming: Incoming, progress: _Progress, result: JobResult, job: Job
@@ -961,7 +1196,9 @@ class SlackBot:
         contador no es motivo para abortar el trabajo.
         """
         try:
-            await self._send(incoming, progress.ts, text=text, markdown=markdown)
+            posted = await self._send(incoming, progress.ts, text=text, markdown=markdown)
+            if progress.ts is None:
+                progress.ts = str(posted["ts"])  # era el primer mensaje: los demás lo editan
         except Exception as error:  # noqa: BLE001
             if not quiet:
                 raise
@@ -974,9 +1211,9 @@ class SlackBot:
         *,
         text: str | None = None,
         markdown: str | None = None,
-    ) -> None:
+    ) -> Any:
         """Publica en el hilo del mensaje, o edita el mensaje `ts` si se indica."""
-        await publish(
+        return await publish(
             self.client,
             channel=incoming.channel,
             thread_ts=incoming.thread_ts,
@@ -1096,6 +1333,8 @@ def _startup_error(what: str, error: Exception) -> SlackError:
 class Check:
     ok: bool
     text: str
+    # Lo opcional que falta se cuenta, pero no es un fallo.
+    required: bool = True
 
 
 async def diagnose(
@@ -1132,6 +1371,9 @@ async def diagnose(
             )
         else:
             checks.append(Check(True, "permisos del bot: " + ", ".join(REQUIRED_SCOPES)))
+        for scope, purpose in OPTIONAL_SCOPES.items():
+            if scope not in granted:
+                checks.append(Check(False, f"opcional, sin `{scope}` no puede {purpose}", False))
 
     try:
         await client_factory(token=tokens.bot).apps_connections_open(app_token=tokens.app)

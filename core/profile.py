@@ -181,6 +181,9 @@ class Slack(_Model):
     max_jobs: int = Field(default=2, ge=1, le=20)
     # Cuánto espera una aprobación antes de darse por rechazada.
     approval_timeout_minutes: int = Field(default=30, ge=1, le=1440)
+    # En un canal, seguir sin mención los hilos donde el agente ya participa. Solo tiene
+    # efecto si la app de Slack recibe los mensajes de los canales.
+    follow_threads: bool = True
 
     @field_validator("allowed_users")
     @classmethod
