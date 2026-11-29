@@ -932,7 +932,7 @@ def test_git_inside_a_workshop(policy: Policy, dirs: dict, workshop: Path) -> No
         "fetch --upload-pack='sh -c x' origin",
         "pull https://example.com/otro.git main",
         "fetch otro-remoto",
-        "commit -F /etc/hostname",  # lee un archivo de fuera para el mensaje
+        "commit -F /etc/hosts",  # lee un archivo de fuera para el mensaje
         "apply /tmp/parche.diff",
         "submodule update --init",
         "worktree add ../otro",
@@ -1034,16 +1034,16 @@ def test_git_options_have_to_be_spelled_out(policy: Policy, dirs: dict, workshop
         "rebase -qx'sh evil.sh' HEAD~1",
         "pull --rebas=interactive origin main",
         "fetch --upload-pa='sh -c x' origin",
-        "commit -F/etc/hostname",
+        "commit -F/etc/hosts",
         "commit -Fmensaje.txt",
-        "commit --fil /etc/hostname",
+        "commit --fil /etc/hosts",
         "commit -mmensaje-pegado",
         "apply --unsafe-paths parche.diff",
         "apply parche.diff",
         "merge -s recursive -X theirs origin/main",
         "checkout --orphan nueva",
         "stash -q branch otra",
-        "add --pathspec-from-file=/etc/hostname",
+        "add --pathspec-from-file=/etc/hosts",
     ]
     for sub in ask:
         assert bash(policy, f"git -C {workshop} {sub}") is ASK, sub
@@ -1102,7 +1102,7 @@ def test_file_command_options_have_to_be_spelled_out(
 def test_a_value_stuck_to_a_short_option_is_still_a_path(policy: Policy, dirs: dict) -> None:
     secret = dirs["home"] / ".ssh" / "id_ed25519"
     assert bash(policy, f"grep -f{secret} {dirs['repo']}/README.md") is NEVER
-    assert bash(policy, f"grep -f/etc/hostname {dirs['repo']}/README.md") is ASK
+    assert bash(policy, f"grep -f/etc/hosts {dirs['repo']}/README.md") is ASK
     assert bash(policy, f"grep -n TODO {dirs['repo']}/README.md") is FREE
     assert bash(policy, f"head -n5 {dirs['repo']}/README.md") is FREE
 
@@ -1249,6 +1249,7 @@ def test_paths_differing_only_in_case_are_the_same_where_the_disk_says_so(
     shouting = Path(str(dirs["other"]).replace("globex", "GLOBEX")) / "memory" / "INDEX.md"
     in_user_repo = Path(str(dirs["repo"]).replace("api", "API")) / "nuevo.py"
     # Donde el disco distingue mayúsculas son rutas distintas, que además no existen.
+    monkeypatch.setattr(permissions, "_FOLD_CASE", False)
     assert policy.classify("Read", {"file_path": str(shouting)}).level is ASK
     monkeypatch.setattr(permissions, "_FOLD_CASE", True)
     assert policy.classify("Read", {"file_path": str(shouting)}).level is NEVER
@@ -1305,11 +1306,11 @@ def test_free_writes_are_limited_to_the_workshops_folder(acme, layout) -> None:
         "file -Cm magia",
         "file --compil -m magia",
         # …o lee un archivo de fuera.
-        "git diff --no-index /etc/hostname /dev/null",
-        "git diff --no-ind /etc/hostname /dev/null",
-        "git diff -O/etc/hostname",
-        "git blame --contents /etc/hostname README.md",
-        "git blame --conten=/etc/hostname README.md",
+        "git diff --no-index /etc/hosts /dev/null",
+        "git diff --no-ind /etc/hosts /dev/null",
+        "git diff -O/etc/hosts",
+        "git blame --contents /etc/hosts README.md",
+        "git blame --conten=/etc/hosts README.md",
     ],
 )
 def test_reading_commands_cannot_be_bent_into_writing_or_running(
@@ -1695,7 +1696,7 @@ def test_git_reads_are_read_by_their_form(policy: Policy, dirs: dict[str, Path])
         "grep -nOless TODO",
         "grep -Opython3 pathlib",
         "ls-remote --raro origin",
-        "diff /etc/hostname /dev/null",  # fuera del repo, `git diff` compara dos archivos
+        "diff /etc/hosts /dev/null",  # fuera del repo, `git diff` compara dos archivos
     ):
         assert bash(policy, f"git -C {repo} {sub}") is ASK, sub
     for sub in (
@@ -1988,11 +1989,11 @@ def test_a_pattern_that_looks_like_a_path_is_not_a_file(
     ):
         assert bash(policy, command) is FREE, command
     for command in (
-        "cat /etc/hostname",  # existe, y está fuera
+        "cat /etc/hosts",  # existe, y está fuera
         "grep -r clave /etc",
         "cat /etc/host*",  # el comodín puede acabar en algo que sí existe
         "cat ~otro/notas.txt",
         'cat "$CARPETA/notas.txt"',
-        f"git -C {repo} diff /etc/hostname /dev/null",
+        f"git -C {repo} diff /etc/hosts /dev/null",
     ):
         assert bash(policy, command) is ASK, command
