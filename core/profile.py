@@ -37,6 +37,12 @@ MEMBER_ID = re.compile(r"[UW][A-Z0-9]{2,}")
 # Herramientas base del agente. `Edit` y `Write` solo escriben sin preguntar dentro de un
 # taller (`core.workspace`); en cualquier otro sitio la política las frena.
 DEFAULT_TOOLS = ("Read", "Grep", "Glob", "Bash", "ToolSearch", "Edit", "Write")
+# Escrituras hacia fuera que un perfil puede dejar libres. Son las que la política sabe
+# leer enteras: a qué repo van, con qué opciones y qué archivos adjuntan.
+FREE_WRITES = (
+    "gh pr comment", "gh pr review", "gh pr create", "gh pr edit", "gh issue comment",
+    "gh issue create", "git push",
+)  # fmt: skip
 
 
 class ProfileError(Exception):
@@ -83,7 +89,8 @@ class McpServer(_Model):
     """Un servidor MCP y cómo se reparten sus herramientas en los tres niveles de permiso.
 
     `allow` y `deny` son patrones sobre el nombre de la herramienta (sin el prefijo
-    `mcp__servidor__`). Lo que no cae en ninguno de los dos pide aprobación.
+    `mcp__servidor__`). Lo que no cae en ninguno de los dos pide aprobación, salvo las de
+    `free_writes`: escriben, y no preguntan mientras haya una persona en la conversación.
     """
 
     type: Literal["stdio", "http", "sse"] = "stdio"
@@ -97,6 +104,7 @@ class McpServer(_Model):
     default: bool = False
     allow: tuple[str, ...] = ()
     deny: tuple[str, ...] = ()
+    free_writes: tuple[str, ...] = ()
 
     @field_validator("type", mode="before")
     @classmethod
@@ -151,6 +159,19 @@ class Permissions(_Model):
     allow: tuple[str, ...] = ()
     deny: tuple[str, ...] = ()
     deny_bash: tuple[str, ...] = ()
+    # Escrituras hacia fuera que no piden aprobación mientras haya una persona en la
+    # conversación. Vacío: todo lo que escribe fuera de un taller pregunta.
+    free_writes: tuple[str, ...] = ()
+
+    @field_validator("free_writes")
+    @classmethod
+    def _known_writes(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for action in value:
+            if action not in FREE_WRITES:
+                raise ValueError(
+                    f"{action!r} no se puede dejar libre (se puede: {', '.join(FREE_WRITES)})"
+                )
+        return tuple(dict.fromkeys(value))
 
     @field_validator("deny_bash")
     @classmethod

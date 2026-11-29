@@ -191,6 +191,14 @@ def plan_job(
         free_writes=request.can_approve,
     )
     connected = {name: config.mcp_servers[name].description for name in selection.names}
+    # Lo que el perfil deja libre vale mientras haya una persona en la conversación.
+    free_writes = list(config.permissions.free_writes) if request.can_approve else []
+    if request.can_approve:
+        free_writes += [
+            f"mcp__{name}__{pattern}"
+            for name in selection.names
+            for pattern in config.mcp_servers[name].free_writes
+        ]
     return Plan(
         job_id=job_id or new_job_id(),
         model=request.model or (skill.model if skill else None) or config.model,
@@ -214,6 +222,8 @@ def plan_job(
             owner=owner_name(request.settings),
             notes=request.notes,
             data=request.data,
+            free_writes=free_writes,
+            github_owners=sorted(policy.github_owners),
         ),
         policy=policy,
         resume=resume,

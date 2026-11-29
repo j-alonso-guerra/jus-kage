@@ -57,10 +57,17 @@ class Decision:
     # de un comentario, el título de un issue). Cuando no lo sabe, además busca órdenes
     # prohibidas en el texto crudo del comando.
     understood: bool = True
+    # Si es una escritura hacia fuera que el perfil dejó libre. Corre sin preguntar, pero
+    # queda apuntada aparte en el registro.
+    writes: bool = False
 
 
 def _free(reason: str = "") -> Decision:
     return Decision(Level.FREE, reason)
+
+
+def _free_write(reason: str) -> Decision:
+    return Decision(Level.FREE, reason, writes=True)
 
 
 def _ask(reason: str, *, understood: bool = False) -> Decision:
@@ -74,7 +81,10 @@ def _never(reason: str, hint: str = "") -> Decision:
 def _worst(first: Decision, second: Decision) -> Decision:
     worse = second if _SEVERITY[second.level] > _SEVERITY[first.level] else first
     understood = first.understood and second.understood
-    return worse if worse.understood == understood else replace(worse, understood=understood)
+    writes = first.writes or second.writes
+    if worse.understood == understood and worse.writes == writes:
+        return worse
+    return replace(worse, understood=understood, writes=writes)
 
 
 def _noting(decision: Decision, note: str) -> Decision:
@@ -516,6 +526,46 @@ _GH_PLAIN_WRITES = frozenset(
         ("label", "create"), ("label", "edit"),
     }
 )  # fmt: skip
+
+
+@dataclass(frozen=True)
+class _GhOptions:
+    """Las opciones con las que una escritura de `gh` se puede dejar libre."""
+
+    valued: frozenset[str]  # llevan un valor: `--opcion valor` o `--opcion=valor`
+    flags: frozenset[str] = frozenset()  # sin valor
+
+
+def _gh_options(valued: str, flags: str = "") -> _GhOptions:
+    return _GhOptions(frozenset(valued.split()) | {"-R", "--repo"}, frozenset(flags.split()))
+
+
+# Quedan fuera las que abren un editor o el navegador (`-e`, `-w`), las que borran
+# (`--delete-last`) y `--recover`, que lee un archivo cualquiera.
+_GH_FREE_WRITES = {
+    ("pr", "comment"): _gh_options("-b --body -F --body-file", "--edit-last --create-if-none"),
+    ("issue", "comment"): _gh_options("-b --body -F --body-file", "--edit-last --create-if-none"),
+    ("pr", "review"): _gh_options(
+        "-b --body -F --body-file", "-a --approve -c --comment -r --request-changes"
+    ),
+    ("pr", "create"): _gh_options(
+        "-a --assignee -B --base -b --body -F --body-file -H --head -l --label -m --milestone "
+        "-p --project -r --reviewer -T --template -t --title",
+        "-d --draft -f --fill --fill-first --fill-verbose --no-maintainer-edit",
+    ),
+    ("pr", "edit"): _gh_options(
+        "--add-assignee --add-label --add-project --add-reviewer -B --base -b --body -F "
+        "--body-file -m --milestone --remove-assignee --remove-label --remove-project "
+        "--remove-reviewer -t --title",
+        "--remove-milestone",
+    ),
+    ("issue", "create"): _gh_options(
+        "-a --assignee -b --body -F --body-file -l --label -m --milestone -p --project "
+        "-T --template -t --title"
+    ),
+}
+# Las que nombran un archivo cuyo contenido sale publicado.
+_GH_FILE_OPTIONS = frozenset({"-F", "--body-file", "-T", "--template"})
 # Grupos de `gh` que cambian qué ejecuta `gh` o con qué credencial: no se aprueban.
 _GH_NEVER_GROUPS = {
     "alias": "cambia qué ejecuta `gh`",
@@ -886,6 +936,8 @@ class McpRules:
 
     allow: tuple[str, ...] = ()
     deny: tuple[str, ...] = ()
+    # Las que escriben y el perfil deja libres mientras haya una persona delante.
+    writes: tuple[str, ...] = ()
 
 
 _BASE_DENY_RULES = (
@@ -931,6 +983,10 @@ class Policy:
     write_roots: tuple[Path, ...] = ()
     # Falso en un trabajo sin nadie delante: ahí ni en los talleres se escribe sin preguntar.
     free_writes: bool = True
+    # Escrituras hacia fuera que el perfil deja libres (`gh pr comment`, `git push`…), y los
+    # dueños de los repos de GitHub a los que pueden ir: los del perfil y ninguno más.
+    free_actions: frozenset[str] = frozenset()
+    github_owners: frozenset[str] = frozenset()
     protected_dirs: tuple[Path, ...] = ()
     protected_branches: tuple[str, ...] = PROTECTED_BRANCHES
     # Carpetas legibles aunque estén bajo una ruta de credenciales del usuario: ahí
@@ -1053,6 +1109,13 @@ class Policy:
             return _never(f"{server}.{tool} está en la lista de nunca del perfil")
         if any(fnmatch.fnmatchcase(tool, pattern) for pattern in rules.allow):
             return _free()
+        if any(fnmatch.fnmatchcase(tool, pattern) for pattern in rules.writes):
+            if self.free_writes:
+                return _free_write(f"{server}.{tool} escribe, y el perfil la deja libre")
+            return _ask(
+                f"{server}.{tool} escribe, y este trabajo corre sin nadie delante",
+                understood=True,
+            )
         return _ask(f"{server}.{tool} no es de solo lectura")
 
     def _file_paths(self, tool_name: str, tool_input: Mapping[str, Any]) -> list[Path]:
@@ -1443,7 +1506,10 @@ class Policy:
         if name.startswith("deploy"):
             return _never("despliegue")
         if name == "gh":
-            return _classify_gh(args)
+            decision = _classify_gh(args)
+            if decision.level is Level.ASK and self._free_gh_write(rest, base):
+                return _free_write("escritura en GitHub que el perfil deja libre")
+            return decision
         if name == "git":
             return self._classify_git(rest, shell)
         if name == "rm":
@@ -1539,6 +1605,51 @@ class Policy:
         return self._unknown(
             name, rest, shell, depth, f"`{name}` no está reconocido como comando de solo lectura"
         )
+
+    def _free_gh_write(self, rest: Sequence[Token], base: Path) -> bool:
+        """Si un `gh` que escribe es de los que el perfil deja libres y se lee entero.
+
+        Leerlo entero es saber a qué repo va y qué lleva. Por eso el repo tiene que venir
+        escrito (`-R dueño/repo`) y ser de un dueño del perfil: un comentario libre hacia
+        cualquier repo de GitHub sería una puerta para sacar lo que el agente lee. Las
+        opciones, de una lista corta y con su valor aparte; y el archivo que se adjunte
+        (`--body-file`), de los que el agente puede leer sin preguntar.
+        """
+        if not self.free_writes or len(rest) < 2 or any(t.dynamic or t.glob for t in rest):
+            return False
+        group, action = rest[0].text, rest[1].text
+        options = _GH_FREE_WRITES.get((group, action))
+        if options is None or f"gh {group} {action}" not in self.free_actions:
+            return False
+        owner, positionals, index = "", 0, 2
+        while index < len(rest):
+            token = rest[index]
+            name, joined, value = token.text.partition("=")
+            index += 1
+            if token.text in options.flags:
+                continue
+            if token.text in options.valued:
+                if index >= len(rest):
+                    return False
+                name, value, token = token.text, rest[index].text, rest[index]
+                index += 1
+            elif not (joined and name.startswith("--") and name in options.valued):
+                if token.text.startswith("-") or "://" in token.text or positionals:
+                    # Una opción fuera de la lista, varias letras juntas, o un PR dado por
+                    # su dirección (que elige el repo por su cuenta).
+                    return False
+                positionals += 1
+                continue
+            if name in ("-R", "--repo"):
+                if owner:
+                    return False
+                owner = _repo_owner(value)
+            elif (
+                name in _GH_FILE_OPTIONS
+                and self._check_read_arg(token, base).level is not Level.FREE
+            ):
+                return False  # publicaría un archivo que el agente no lee sin preguntar
+        return bool(owner) and owner.casefold() in self.github_owners
 
     def _unknown(
         self, by: str, rest: Sequence[Token], shell: _Shell, depth: int, reason: str
@@ -1854,6 +1965,15 @@ class Policy:
                 "`git push origin HEAD:<rama>`.",
             )
         shell.pushes.append((where, [_push_source(refspec) for refspec in refspecs]))
+        if (
+            self.free_writes
+            and "git push" in self.free_actions
+            and names[0] == "origin"
+            and self._workshop_root(where)
+        ):
+            # Solo lo que el agente hizo en un taller suyo: lo que haya en un clon del
+            # usuario es trabajo del usuario, y eso lo sube él.
+            return _free_write("subida de un taller que el perfil deja libre")
         return _ask("publica commits", understood=True)
 
     def _classify_git_read(
@@ -2190,6 +2310,13 @@ def _gh_foreign_host(args: list[str], endpoint: str = "") -> str:
     return next((host for host in hosts if host and host.casefold() not in _GITHUB_HOSTS), "")
 
 
+def _repo_owner(repo: str) -> str:
+    """El dueño de un repo escrito como `dueño/repo` o `servidor/dueño/repo`."""
+    parts = repo.split("/")
+    owner = parts[-2] if len(parts) in (2, 3) and "://" not in repo else ""
+    return owner if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", owner) else ""
+
+
 def _repo_host(repo: str) -> str:
     """El servidor de un repo escrito como `servidor/dueño/repo` o como dirección."""
     if "://" in repo:
@@ -2410,8 +2537,18 @@ def build_policy(
             for path in (*profile.sibling_dirs, profile.state_dir / SECRETS_DIR)
         ),
         trusted_dirs=trusted,
+        free_actions=frozenset(config.permissions.free_writes),
+        github_owners=frozenset(
+            owner.casefold()
+            for owner in (config.github.org, *(_repo_owner(r.github or "") for r in config.repos))
+            if owner
+        ),
         mcp={
-            name: McpRules(config.mcp_servers[name].allow, config.mcp_servers[name].deny)
+            name: McpRules(
+                config.mcp_servers[name].allow,
+                config.mcp_servers[name].deny,
+                config.mcp_servers[name].free_writes,
+            )
             for name in servers
         },
         own_servers=frozenset(own_servers),
@@ -2623,6 +2760,11 @@ class PermissionGate:
             )
             return Verdict(False, Level.NEVER, _never_message(decision))
         if decision.level is Level.FREE:
+            if decision.writes:
+                # Nadie la aprobó: que al menos quede dicho qué se escribió y por qué pasó.
+                self._record(
+                    "free_write", {"tool": tool_name, "action": action, "reason": decision.reason}
+                )
             return Verdict(True, Level.FREE)
 
         details = ""

@@ -19,6 +19,7 @@ from core.permissions import (
     PermissionGate,
     read_only_approver,
 )
+from core.profile import load_profile
 from core.sessions import SessionStore
 from core.skills import load_skills
 
@@ -115,6 +116,39 @@ def test_each_order_says_whether_someone_can_approve(acme, layout, settings) -> 
     assert "Aprobaciones: no disponibles" in alone.user_message.split("</kage>")[0]
     assert "Aprobaciones: disponibles" in watched.user_message.split("</kage>")[0]
     assert "se le muestra a Ana" in watched.user_message
+
+
+def test_the_writes_a_profile_frees_reach_the_order_and_the_policy(layout, settings) -> None:
+    """Solo con alguien delante: un trabajo que corre solo no escribe hacia fuera."""
+
+    async def someone(request):
+        raise AssertionError("no se llama al planificar")
+
+    path = layout.profile_dir("acme") / "profile.yaml"
+    text = path.read_text().replace(
+        "    allow: [get_*, list_*]\n",
+        "    allow: [get_*, list_*]\n    free_writes: [create_task]\n",
+    )
+    path.write_text(
+        text.replace("permissions:\n", "permissions:\n  free_writes: [gh pr comment]\n")
+    )
+    acme = load_profile("acme", layout)
+    memory = memory_of(acme, layout)
+    comment = {"command": "gh pr comment 7 -R acme-inc/api --body hola"}
+
+    watched = plan_job(make_request(acme, layout, settings, approver=someone), memory=memory)
+    envelope = watched.user_message.split("</kage>")[0]
+    assert "Escrituras libres en este trabajo" in envelope
+    assert "`gh pr comment`, `mcp__tablero__create_task`" in envelope and "`acme-inc`" in envelope
+    assert watched.policy.classify("Bash", comment).level is Level.FREE
+    assert watched.policy.classify("mcp__tablero__create_task", {}).level is Level.FREE
+
+    alone = plan_job(make_request(acme, layout, settings), memory=memory)
+    assert "Escrituras libres" not in alone.user_message
+    assert alone.policy.classify("Bash", comment).level is Level.ASK
+    assert alone.policy.classify("mcp__tablero__create_task", {}).level is Level.ASK
+    # El mensaje de sistema no cambia: una sesión se usa con y sin nadie delante.
+    assert alone.system_prompt == watched.system_prompt
 
 
 # --------------------------------------------------------------------------- opciones

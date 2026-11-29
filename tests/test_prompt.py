@@ -51,6 +51,19 @@ def test_data_cannot_close_its_block_or_open_an_envelope() -> None:
     assert text.rstrip().endswith("</hilo-de-slack>\n\n¿qué opinas?")
 
 
+def test_the_envelope_says_which_writes_are_free_when_someone_is_there() -> None:
+    free = ("gh pr comment", "git push", "mcp__tablero__create_task")
+    watched = message(can_approve=True, free_writes=free, github_owners=("acme-inc",))
+    envelope = watched.split("</kage>")[0]
+    assert "Escrituras libres en este trabajo" in envelope
+    assert "`gh pr comment`, `git push`, `mcp__tablero__create_task`" in envelope
+    assert "`-R dueño/repo`, de `acme-inc`" in envelope and "solo desde un taller" in envelope
+    # Sin nadie delante no hay escrituras libres, las tenga el perfil o no.
+    alone = message(can_approve=False, free_writes=free, github_owners=("acme-inc",))
+    assert "Escrituras libres" not in alone
+    assert "Escrituras libres" not in message(can_approve=True)
+
+
 def test_block_names_are_checked() -> None:
     for tag in ("", "kage>", "Hilo", "con espacio", "a"):
         with pytest.raises(ValueError, match="nombre de bloque inválido"):

@@ -80,6 +80,10 @@ def test_streamable_http_is_http() -> None:
         ({"mcp_servers": {"s": {"type": "stdio"}}}, "command"),
         ({"mcp_servers": {"a__b": {"type": "http", "url": "https://x"}}}, "mcp_servers"),
         ({"permissions": {"deny_bash": ["(sin cerrar"]}}, "deny_bash"),
+        # Lo que no se hace nunca, o lo que la política no sabe leer entero, no se libera.
+        ({"permissions": {"free_writes": ["gh pr merge"]}}, "no se puede dejar libre"),
+        ({"permissions": {"free_writes": ["gh api"]}}, "no se puede dejar libre"),
+        ({"permissions": {"free_writes": ["rm"]}}, "free_writes"),
         ({"github": {"default_repo": "sin-barra"}}, "default_repo"),
     ],
 )
@@ -90,6 +94,24 @@ def test_invalid_profiles_are_rejected(layout: Layout, change: dict, fragment: s
     with pytest.raises(ProfileError) as error:
         load_profile(folder, layout)
     assert fragment in str(error.value)
+
+
+def test_a_profile_lists_the_writes_it_frees() -> None:
+    config = ProfileConfig.model_validate(
+        {
+            "name": "demo",
+            "model": "m",
+            "permissions": {"free_writes": ["gh pr comment", "git push", "gh pr comment"]},
+            "mcp_servers": {
+                "s": {"type": "http", "url": "https://x.example/mcp", "free_writes": ["crear_*"]}
+            },
+        }
+    )
+    assert config.permissions.free_writes == ("gh pr comment", "git push")
+    assert config.mcp_servers["s"].free_writes == ("crear_*",)
+    assert (
+        ProfileConfig.model_validate({"name": "demo", "model": "m"}).permissions.free_writes == ()
+    )
 
 
 def test_name_must_match_folder(layout: Layout) -> None:

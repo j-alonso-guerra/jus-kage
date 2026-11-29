@@ -51,6 +51,7 @@ mcp_servers: {}
 #    tags: [tareas]                  # las skills piden servidores por etiqueta
 #    default: true                   # se conecta en el chat libre
 #    allow: [get_*, list_*, search_*]   # nivel libre (solo lectura)
+#    free_writes: [create_task]         # escriben, y no preguntan si hay alguien delante
 #    deny: [delete_*]                   # nivel nunca
 #                                       # lo demás pide aprobación
 #  local:
@@ -66,6 +67,10 @@ permissions:
   allow: []               # reglas extra de nivel libre (sintaxis del motor)
   deny: []                # reglas extra de nivel nunca
   deny_bash: []           # regex sobre comandos de Bash que nunca se ejecutan
+  # Escrituras hacia fuera que no piden aprobación mientras haya una persona delante. Se
+  # pueden liberar: gh pr comment, gh pr review, gh pr create, gh pr edit, gh issue comment,
+  # gh issue create y git push (solo desde un taller). Vacío: todas preguntan.
+  free_writes: []
 
 # Lo que este perfil cambia de una skill (opcional).
 skills: {}

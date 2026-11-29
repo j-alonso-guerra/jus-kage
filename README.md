@@ -100,8 +100,8 @@ Cada una tiene un test que falla si se rompe (`tests/test_architecture.py` y vec
 
 | Nivel | Qué incluye | Cómo se aplica |
 |---|---|---|
-| Libre | Leer código, PRs, tareas y docs. Escribir dentro de un taller | Reglas `allowed_tools` más `Policy.classify` |
-| Con aprobación | Todo lo que escribe fuera de la memoria | Callback `can_use_tool` → función de aprobación |
+| Libre | Leer código, PRs, tareas y docs. Escribir dentro de un taller. Las escrituras que el perfil deje libres | Reglas `allowed_tools` más `Policy.classify` |
+| Con aprobación | Lo demás que escribe fuera de la memoria | Callback `can_use_tool` → función de aprobación |
 | Nunca | Fusionar, desplegar, borrar ramas o datos, producción | `disallowed_tools` más un hook que corre antes de cada acción |
 
 ### Aprobaciones
@@ -164,6 +164,41 @@ Detalles que sostienen la regla:
   pongas ahí nada que escriba.
 - Cada petición y su respuesta quedan en el registro del perfil, con la acción y quién
   respondió.
+
+### Escrituras libres
+
+De fábrica, todo lo que escribe fuera de un taller pide aprobación. Un perfil puede dejar
+libres algunas escrituras, para que el agente decida por su cuenta en lo que no es grave:
+
+```yaml
+permissions:
+  free_writes: [gh pr comment, gh pr review, gh pr create, git push]
+
+mcp_servers:
+  tareas:
+    allow: [get_*, list_*]                  # leen: libres siempre
+    free_writes: [create_task, update_task] # escriben: libres con alguien delante
+    deny: [delete_*]                        # nunca
+```
+
+- Se pueden liberar `gh pr comment`, `gh pr review`, `gh pr create`, `gh pr edit`,
+  `gh issue comment`, `gh issue create` y `git push`, y nada más: son las escrituras que la
+  política sabe leer enteras. Lo de nivel «nunca» no se libera.
+- **Libre no es a ciegas.** Un `gh` libre tiene que decir a qué repo va (`-R dueño/repo`), y
+  ese repo tiene que ser de `github.org` o del dueño de alguno de los `repos` del perfil: un
+  comentario libre hacia cualquier repo de GitHub sería una forma de sacar lo que el agente
+  lee. Las opciones van con su valor aparte (`--body '…'`), sin editor, navegador ni
+  `--delete-last`, y lo que adjunte un `--body-file` tiene que ser un archivo que el agente
+  pueda leer sin preguntar. Lo que no encaje ahí pide aprobación.
+- `git push` es libre solo desde un taller y con sus reglas de siempre: solo en su comando,
+  a una rama con nombre que no esté protegida, sin forzar. Lo que haya en un clon tuyo lo
+  subes tú.
+- **Hace falta una persona en la conversación.** En un trabajo que corre solo (un
+  disparador, una tubería) estas escrituras siguen sin hacerse.
+- Cada una queda en el registro como `free_write`, con la acción exacta.
+- Siguen pidiendo aprobación, las libere quien las libere: ejecutar un programa que la
+  política no conoce (las pruebas de un proyecto ejecutan su código), escribir archivos
+  fuera de un taller y `gh api` con un método que escribe.
 
 Además de los tres niveles:
 
@@ -302,7 +337,8 @@ profiles/<perfil>/state/
   pegados (`--exe` por `--exec`, `-x<comando>`), así que en vez de vigilar las opciones
   peligrosas se admiten solo las conocidas; cualquier otra pide aprobación. Lo mismo con
   `cp`, `mv`, `mkdir`, `touch` y `rm`.
-- **Salir del taller pide aprobación.** `git push` te muestra el comando y, debajo, qué
+- **Salir del taller pide aprobación**, salvo que el perfil deje libre `git push` (ver
+  [Escrituras libres](#escrituras-libres)). `git push` te muestra el comando y, debajo, qué
   commits y qué archivos salen: lo calcula Kage a partir del repo, no lo cuenta el agente.
   Por eso la subida va sola en su comando: si viniera junto a un `git commit`, ese commit
   saldría sin haberse mostrado. Abrir el PR (`gh pr create`, como borrador) es otra

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ from core.permissions import (
     read_only_approver,
     visible,
 )
+from core.profile import load_profile
 
 FREE, ASK, NEVER = Level.FREE, Level.ASK, Level.NEVER
 
@@ -2210,3 +2212,148 @@ def test_a_variable_already_in_the_environment_is_not_redefined(
     monkeypatch.setenv("n", "otro")
     assert bash(policy, f"F={readme}; cat $F") is ASK
     assert bash(policy, "for n in 1 2; do gh pr view $n; done") is ASK
+
+
+# ------------------------------------------------------------- escrituras libres
+
+
+@pytest.fixture
+def trusting(policy: Policy) -> Policy:
+    """El mismo perfil, que además deja libres algunas escrituras hacia fuera."""
+    return replace(
+        policy,
+        free_actions=frozenset({"gh pr comment", "gh pr review", "gh pr create", "git push"}),
+        github_owners=frozenset({"acme-inc"}),
+        mcp={
+            "tablero": McpRules(
+                allow=("get_*", "list_*"),
+                deny=("delete_*", "*_prod"),
+                writes=("create_task", "update_*"),
+            )
+        },
+    )
+
+
+def test_a_profile_can_free_some_writes(trusting: Policy, policy: Policy) -> None:
+    for command in (
+        "gh pr comment 7 -R acme-inc/api --body 'Listo, gracias.'",
+        "gh pr comment 7 --repo=acme-inc/api -b hola",
+        "gh pr comment 7 -R github.com/acme-inc/api --body hola",
+        "gh pr review 7 -R acme-inc/api --comment --body 'Un detalle en la línea 3.'",
+        "gh pr review 7 -R acme-inc/api --approve",
+        "gh pr review 7 -R ACME-inc/api -r -b 'Falta la prueba.'",
+        "gh pr create -R acme-inc/api --head kage/x --base main --draft --title T --body B",
+        "echo 'un texto largo' | gh pr comment 7 -R acme-inc/api -F -",
+        "for n in 7 8; do gh pr comment $n -R acme-inc/api --body 'Revisado.'; done",
+        "timeout 30 gh pr comment 7 -R acme-inc/api --body hola",
+    ):
+        assert bash(trusting, command) is FREE, command
+        assert bash(policy, command) is ASK, command  # sin la lista, sigue preguntando
+
+
+def test_a_freed_write_has_to_be_read_whole(trusting: Policy, dirs: dict[str, Path]) -> None:
+    """Libre no es a ciegas: tiene que saberse a qué repo va y qué lleva."""
+    repo, secret = dirs["repo"], dirs["home"] / ".ssh" / "id_ed25519"
+    for command in (
+        "gh pr comment 7 --body hola",  # no dice a qué repo va
+        "gh pr comment 7 -R otra-org/api --body hola",  # un repo que no es del perfil
+        "gh pr comment https://github.com/otra-org/api/pull/7 -R acme-inc/api --body hola",
+        "gh pr comment 7 -R acme-inc/api -R otra-org/api --body hola",
+        "gh pr comment 7 -R acme-inc/api --body-file /etc/hosts",  # un archivo de fuera
+        "gh pr comment 7 -R acme-inc/api -F/etc/hosts",
+        "gh pr comment 7 -R acme-inc/api --web",
+        "gh pr comment 7 -R acme-inc/api --editor",
+        "gh pr comment 7 -R acme-inc/api --delete-last --yes",
+        "gh pr comment 7 -R acme-inc/api -bhola",  # el valor pegado a la opción
+        'gh pr comment 7 -R acme-inc/api --body "$(cat notas.txt)"',
+        "gh pr comment 7 -R acme-inc/api --body $TEXTO",
+        "gh pr comment 7 -R acme-inc/api --body hola*",
+        "gh pr comment 7 8 -R acme-inc/api --body hola",
+        "gh pr edit 7 -R acme-inc/api --title x",  # esta, el perfil no la liberó
+        "gh issue comment 7 -R acme-inc/api --body hola",
+        "gh pr close 7 -R acme-inc/api",  # y esta no es de las que se pueden liberar
+        "gh api repos/acme-inc/api/issues/7/comments -f body=hola",
+        "env GH_REPO=otra-org/api gh pr comment 7 -R acme-inc/api --body hola",
+    ):
+        assert bash(trusting, command) is ASK, command
+    assert bash(trusting, f"gh pr comment 7 -R acme-inc/api --body-file {repo}/README.md") is FREE
+    # Y lo que no se hace nunca sigue sin hacerse.
+    assert bash(trusting, f"gh pr comment 7 -R acme-inc/api -F {secret}") is NEVER
+    assert bash(trusting, "gh pr merge 7 -R acme-inc/api") is NEVER
+    assert bash(trusting, "gh pr comment 7 -R acme-inc/api --body x && gh pr merge 7") is NEVER
+    assert bash(trusting, 'gh pr comment 7 -R acme-inc/api --body "$(gh pr merge 7)"') is NEVER
+
+
+def test_freed_writes_need_someone_in_the_conversation(trusting: Policy) -> None:
+    """Un trabajo que corre solo (un disparador) no escribe hacia fuera, esté libre o no."""
+    alone = replace(trusting, free_writes=False)
+    assert bash(trusting, "gh pr comment 7 -R acme-inc/api --body hola") is FREE
+    assert bash(alone, "gh pr comment 7 -R acme-inc/api --body hola") is ASK
+    assert trusting.classify("mcp__tablero__create_task", {}).level is FREE
+    assert alone.classify("mcp__tablero__create_task", {}).level is ASK
+
+
+def test_a_profile_can_free_some_tools_of_a_server(trusting: Policy, policy: Policy) -> None:
+    assert trusting.classify("mcp__tablero__update_status", {}).level is FREE
+    assert trusting.classify("mcp__tablero__get_task", {}).level is FREE
+    assert trusting.classify("mcp__tablero__move_card", {}).level is ASK
+    assert trusting.classify("mcp__tablero__delete_task", {}).level is NEVER
+    assert trusting.classify("mcp__tablero__update_prod", {}).level is NEVER  # nunca gana
+    assert policy.classify("mcp__tablero__create_task", {}).level is ASK
+    # El motor no las aprueba por su cuenta: pasan por la política, que mira si hay alguien.
+    assert not [rule for rule in trusting.allow_rules() if "create" in rule or "update" in rule]
+
+
+def test_a_workshop_push_can_be_freed_and_its_rules_stay(
+    trusting: Policy, policy: Policy, workshop: Path, dirs: dict[str, Path]
+) -> None:
+    push = f"git -C {workshop} push"
+    assert bash(trusting, f"{push} -u origin kage/tarea") is FREE
+    assert bash(trusting, f"{push} origin HEAD:arreglo") is FREE
+    assert bash(policy, f"{push} -u origin kage/tarea") is ASK
+    for command in (
+        f"{push} origin main",
+        f"{push} --force origin kage/tarea",
+        f"{push} origin",
+        f"git -C {workshop} add x && {push} -u origin kage/tarea",
+    ):
+        assert bash(trusting, command) is NEVER, command
+    assert bash(trusting, f"{push} otro-remoto kage/tarea") is ASK
+    # Lo que hay en un clon del usuario es trabajo del usuario: eso lo sube él.
+    assert bash(trusting, f"git -C {dirs['repo']} push origin mi-rama") is ASK
+
+
+async def test_a_freed_write_is_written_down(trusting: Policy) -> None:
+    events: list[tuple[str, dict]] = []
+    gate = PermissionGate(
+        trusting, read_only_approver, lambda event, data: events.append((event, data))
+    )
+    comment = "gh pr comment 7 -R acme-inc/api --body hola"
+    verdict = await gate.resolve("Bash", {"command": comment})
+    assert verdict.allowed and verdict.level is FREE
+    assert [(event, data["action"]) for event, data in events] == [("free_write", comment)]
+    events.clear()
+    assert (await gate.resolve("mcp__tablero__create_task", {"title": "x"})).allowed
+    assert [event for event, _ in events] == ["free_write"]
+    events.clear()
+    assert (await gate.resolve("Bash", {"command": "gh pr view 7 -R acme-inc/api"})).allowed
+    assert events == []  # leer no se apunta aquí
+
+
+def test_the_profile_says_which_writes_are_free(acme, layout) -> None:
+    path = acme.dir / "profile.yaml"
+    text = path.read_text().replace(
+        "    allow: [get_*, list_*]\n",
+        "    allow: [get_*, list_*]\n    free_writes: [create_task]\n",
+    )
+    text = text.replace(
+        "permissions:\n", "permissions:\n  free_writes: [gh pr comment, git push]\n"
+    )
+    path.write_text(text)
+    profile = load_profile("acme", layout)
+    built = build_policy(profile, personal_memory=layout.personal_memory_dir, servers=("tablero",))
+    assert built.free_actions == {"gh pr comment", "git push"}
+    assert built.github_owners == {"acme-inc"}  # la organización y los dueños de sus repos
+    assert built.mcp["tablero"].writes == ("create_task",)
+    assert bash(built, "gh pr comment 7 -R acme-inc/api --body hola") is FREE
+    assert bash(built, "gh pr comment 7 -R otra-org/api --body hola") is ASK
