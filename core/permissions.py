@@ -828,6 +828,140 @@ _SED_PRINT = re.compile(r"^(\d+|\$|/[^/]*/)(,(\d+|\$|\+\d+|/[^/]*/))?[pq=]$")
 _AWK_UNSAFE = re.compile(
     r"system|getline|[|>@]|close\s*\(|ENVIRON|ARGV|ARGC|SYMTAB|FUNCTAB|PROCINFO"
 )
+# Palabras de awk tras las que empieza una expresión o una sentencia: una `/` detrás abre
+# una expresión regular. Las de la segunda lista solo lo son en algunos awk.
+_AWK_KEYWORDS = frozenset(
+    {
+        "BEGIN", "END", "function", "getline", "if", "else", "while", "for", "do", "break",
+        "continue", "next", "nextfile", "exit", "return", "delete", "in", "print", "printf",
+    }
+)  # fmt: skip
+_AWK_UNSURE = frozenset(
+    {
+        "BEGINFILE", "ENDFILE", "switch", "case", "default", "func",
+        # Funciones propias de awk: sin su paréntesis, cada awk las lee a su manera.
+        "length", "substr", "index", "split", "sub", "gsub", "match", "sprintf", "sin", "cos",
+        "atan2", "exp", "log", "int", "sqrt", "rand", "srand", "tolower", "toupper", "close",
+        "system", "fflush",
+    }
+)  # fmt: skip
+_AWK_HEADERS = frozenset({"if", "while", "for", "switch"})
+_AWK_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_AWK_NUMBER = re.compile(r"\.?[0-9][0-9A-Za-z_.]*")
+
+
+def _awk_code(program: str) -> str | None:
+    """Un programa de awk sin el texto de sus cadenas, sus patrones ni sus comentarios.
+
+    En `$0 !~ /src\\/test|openapi/` la barra vertical es parte del patrón, no una tubería,
+    y en `"a > b"` el `>` es texto. Para apartarlos hay que leer el programa como lo lee
+    awk, y ahí una `/` es una división detrás de un valor y abre un patrón en cualquier
+    otro sitio. Equivocarse en eso escondería código: `1 / system("x") / 1` no lleva
+    ningún patrón.
+
+    Por eso devuelve None en cuanto algo se puede leer de dos maneras, o cuando gawk,
+    mawk y el awk de BSD no cortan igual (un `[` dentro de un patrón, una `/` detrás de
+    otro patrón o del paréntesis de un `if`). Con None se mira el programa entero.
+
+    De paso distingue los signos que solo a veces escriben: `>` manda la salida a un
+    archivo únicamente en un `print` o un `printf` y fuera de paréntesis (en el resto es
+    «mayor que», y sale como `GT`), y `||` es un «o», no dos tuberías (sale como `OR`).
+    """
+    out: list[str] = []
+    printing: int | None = None  # a cuántos paréntesis de profundidad empezó el `print`
+    # Si lo último leído es un valor (una `/` detrás divide), no lo es (abre un patrón), o
+    # no se sabe (None).
+    value: bool | None = False
+    headers: list[bool] = []  # por cada paréntesis abierto, si es el de un `if`, `while`…
+    word = ""  # la palabra que hay justo antes, para reconocer `if (` y `length(`
+    index, length = 0, len(program)
+    while index < length:
+        char = program[index]
+        if char in " \t":
+            index += 1
+            continue
+        before, word = word, ""
+        if char == "\n":
+            out.append("\n")
+            if value is True:
+                printing = None  # tras un valor, el salto de línea cierra la sentencia
+            value = False
+            index += 1
+        elif char == "#":
+            end = program.find("\n", index)
+            index = length if end < 0 else end
+            word = before
+        elif char == '"':
+            end = index + 1
+            while end < length and program[end] != '"':
+                if program[end] == "\n":
+                    return None
+                end += 2 if program[end] == "\\" else 1
+            if end >= length:
+                return None
+            out.append('""')
+            value = True
+            index = end + 1
+        elif char == "/" and value is not True:
+            if value is None:
+                return None
+            end = index + 1
+            while end < length and program[end] != "/":
+                if program[end] in "\n[":
+                    return None
+                end += 2 if program[end] == "\\" else 1
+            if end >= length:
+                return None
+            out.append("/R/")
+            value = None  # tras un patrón, mawk abriría otro y los demás dividirían
+            index = end + 1
+        elif match := _AWK_WORD.match(program, index):
+            word = match.group()
+            out.append(word)
+            index = match.end()
+            value = None if word in _AWK_UNSURE else word not in _AWK_KEYWORDS
+            if word in ("print", "printf"):
+                printing = len(headers)
+        elif match := _AWK_NUMBER.match(program, index):
+            out.append(match.group())
+            value = True
+            index = match.end()
+        elif char == "(":
+            headers.append(before in _AWK_HEADERS)
+            out.append(char)
+            value = False
+            index += 1
+        elif char == ")":
+            # Tras el `)` de un `if (…)` empieza una sentencia, pero mawk divide igual.
+            value = None if headers and headers.pop() else True
+            out.append(char)
+            index += 1
+        elif char == "]":
+            out.append(char)
+            value = True
+            index += 1
+        elif program.startswith(("++", "--"), index):
+            out.append(program[index : index + 2])  # detrás de un valor sigue siendo un valor
+            index += 2
+        elif program.startswith("||", index):
+            out.append(" OR ")
+            value = False
+            index += 2
+        elif char == ">":
+            out.append(">" if printing == len(headers) else " GT ")
+            value = False
+            index += 1
+        elif char in "+-*/%^=<!~?:,;{}[&|$":
+            if char in ";}":
+                printing = None
+            out.append(char)
+            value = False
+            index += 1
+        else:
+            return None  # una barra invertida suelta, `@`, un acento grave, letras no ASCII…
+    return "".join(out)
+
+
 _RECURSIVE_READERS = frozenset({"grep", "egrep", "fgrep", "rg", "find", "tree", "du", "ls"})
 _WRAPPERS = frozenset({"command", "builtin", "nohup", "time", "nice", "timeout", "stdbuf", "xargs"})
 # Comandos con reglas de «nunca»: se buscan también detrás de un programa desconocido.
@@ -1722,7 +1856,11 @@ class Policy:
             else:
                 files.append(rest[index])
             index += 1
-        if script is None or _AWK_UNSAFE.search(script):
+        if script is None:
+            return _ask("awk sin programa")
+        # Lo que va dentro de una cadena o de un patrón no ejecuta ni escribe nada.
+        code = _awk_code(script)
+        if _AWK_UNSAFE.search(script if code is None else code):
             return _ask("awk con un programa que puede escribir, ejecutar o leer otros archivos")
         return self._classify_reader(files, base)
 
