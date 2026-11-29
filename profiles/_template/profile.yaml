@@ -28,11 +28,16 @@ read_dirs: []
 github:
   org: null               # organización por defecto
   default_repo: null      # dueño/repo que se asume en «el PR 123»
+  # Con qué nombre y correo firma el agente los commits que hace en un taller. Si faltan,
+  # vale la identidad de git de la máquina.
+  # commit_name: Tu Nombre
+  # commit_email: tu-correo@ejemplo.com
+  # protected_branches: [estable]   # ramas a las que nunca sube, además de main, master, dev…
 
 repos: []
 #  - name: mi-servicio
-#    github: mi-org/mi-servicio
-#    path: /ruta/al/clon
+#    github: mi-org/mi-servicio      # hace falta para abrir un taller sobre un PR
+#    path: /ruta/al/clon             # se lee, nunca se escribe: los cambios van en un taller
 #    description: qué hace
 
 # Servidores MCP. Los secretos se escriben como ${VARIABLE} y se definen en .env.
@@ -56,7 +61,8 @@ mcp_servers: {}
 #      API_KEY: ${EJEMPLO_API_KEY}
 
 permissions:
-  tools: [Read, Grep, Glob, Bash, ToolSearch]
+  # Edit y Write solo escriben sin preguntar dentro de un taller; fuera, la política las frena.
+  tools: [Read, Grep, Glob, Bash, ToolSearch, Edit, Write]
   allow: []               # reglas extra de nivel libre (sintaxis del motor)
   deny: []                # reglas extra de nivel nunca
   deny_bash: []           # regex sobre comandos de Bash que nunca se ejecutan

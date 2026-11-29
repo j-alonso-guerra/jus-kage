@@ -4,8 +4,8 @@ Agente personal en Python sobre el [Claude Agent SDK](https://code.claude.com/do
 Tiene un núcleo que es tuyo y no cambia entre trabajos, y un perfil por empresa que se
 enchufa y se desenchufa. La especificación completa está en [PLAN.md](PLAN.md).
 
-**Estado: fase 4 en curso.** Agente por CLI y por Slack, con escritura bajo aprobación,
-disparadores y servicio de systemd. Falta el flujo de tarea a PR en un worktree.
+**Estado: las cuatro fases del plan.** Agente por CLI y por Slack, con escritura bajo
+aprobación, disparadores, servicio de systemd y flujo de tarea a PR en un taller aparte.
 
 ## Uso
 
@@ -56,6 +56,7 @@ kage/
 │  ├─ agent.py            único archivo que importa el Agent SDK
 │  ├─ permissions.py      los tres niveles de permiso y la puerta de aprobación
 │  ├─ sessions.py         nombre o hilo de Slack ↔ session_id, por perfil
+│  ├─ workspace.py        talleres: copias de trabajo aparte donde el agente cambia código
 │  ├─ profile.py          carga y valida un perfil
 │  ├─ skills.py           carga las skills y decide cuál aplica a una orden
 │  ├─ notes.py            lee y escribe la memoria
@@ -64,7 +65,7 @@ kage/
 │  ├─ updates.py          recordatorios: cambios entre máquinas y pendientes
 │  ├─ events.py           tipos propios: pedido, eventos y resultado de un trabajo
 │  └─ memory/             memoria personal (Markdown)
-├─ skills/                revisar-pr, crear-tarea y resumen-diario
+├─ skills/                revisar-pr, crear-tarea, resumen-diario y tarea-a-pr
 ├─ interfaces/
 │  ├─ cli.py              la CLI
 │  ├─ slack_app.py        la app de Slack: Bolt en Socket Mode
@@ -98,7 +99,7 @@ Cada una tiene un test que falla si se rompe (`tests/test_architecture.py` y vec
 
 | Nivel | Qué incluye | Cómo se aplica |
 |---|---|---|
-| Libre | Leer código, PRs, tareas y docs | Reglas `allowed_tools` más `Policy.classify` |
+| Libre | Leer código, PRs, tareas y docs. Escribir dentro de un taller | Reglas `allowed_tools` más `Policy.classify` |
 | Con aprobación | Todo lo que escribe fuera de la memoria | Callback `can_use_tool` → función de aprobación |
 | Nunca | Fusionar, desplegar, borrar ramas o datos, producción | `disallowed_tools` más un hook que corre antes de cada acción |
 
@@ -116,8 +117,9 @@ exacta: el comando completo, o la herramienta con cada uno de sus argumentos.
   hilo. Si la orden se dio en un canal, llegan por mensaje directo, para que lo que se va a
   ejecutar no quede publicado en el canal. Sin respuesta en `slack.approval_timeout_minutes`
   (30 por defecto), la acción se da por rechazada.
-- **Sin nadie delante** (una tubería, un cron, una evaluación) no hay a quién preguntar:
-  esas acciones se rechazan y el agente entrega el comando para que lo ejecutes tú.
+- **Sin nadie delante** (una tubería, un cron, un disparador, una evaluación) no hay a
+  quién preguntar: esas acciones se rechazan y el agente entrega el comando para que lo
+  ejecutes tú. En esos trabajos tampoco hay talleres: no se escribe nada sin preguntar.
 
 Detalles que sostienen la regla:
 
@@ -134,7 +136,18 @@ Detalles que sostienen la regla:
 - Lo prohibido lo es por cualquier camino. `gh pr merge` no se ejecuta nunca, y tampoco
   `gh api …/merge`, `gh workflow run`, `gh release create` ni nada que cambie la
   configuración o las credenciales de `gh` (`gh alias`, `gh extension`, `gh auth`,
-  `gh secret`…).
+  `gh secret`…). Tampoco detrás de otro programa: `env git push --force …` sigue siendo un
+  push forzado.
+- Un comando es libre solo si Kage lo lee igual que el shell que lo va a ejecutar. El
+  analizador se contrasta en las pruebas con `bash` y `zsh` de verdad, y lo que cada uno
+  lee a su manera (`>!`, un retorno de carro) no se adivina: pide aprobación.
+- Piden aprobación, aunque parezcan lecturas: `xargs` (sus argumentos llegan por la entrada
+  y no se ven), definir una variable de entorno (`PATH=…; git status` ya no corre el `git`
+  de siempre), un `cd` que puede no ejecutarse (`algo && cd carpeta; …`) y las opciones con
+  las que un lector escribe o lanza un programa (`sort -o`, `git grep -O<programa>`,
+  `git log --output=…`), también abreviadas o con el valor pegado.
+- `gh` y `git ls-remote` solo hablan con GitHub y con los remotos del repo. Hacia otra
+  dirección no son una consulta: son una salida a internet, y no se ejecutan.
 - Lo que está en `permissions.allow` del perfil es de nivel libre y **no** pregunta: no
   pongas ahí nada que escriba.
 - Cada petición y su respuesta quedan en el registro del perfil, con la acción y quién
@@ -236,6 +249,66 @@ está el [servicio](#servicio).
    conexión de Socket Mode y la lista de usuarios.
 7. `kage --profile <perfil> slack` y escríbele al bot por mensaje directo.
 
+## Talleres: de una tarea a un PR
+
+Kage puede cambiar código, pero nunca en tus carpetas. Cuando un encargo lo pide
+(«implementa la tarea 41», «arregla lo que comentaron en el PR 7»), la skill `tarea-a-pr`
+abre un **taller**: un `git worktree` aparte, con su propia rama.
+
+```
+profiles/<perfil>/state/
+  repos/<repo>/            clon propio de Kage, sin archivos de trabajo
+  work/talleres/<nombre>/  el taller: aquí escribe el agente
+```
+
+- **Tu clon no se toca.** Kage guarda su propio clon de cada repo; el tuyo solo se usa
+  como caché de objetos al clonar. No le añade ramas, ni worktrees, ni configuración.
+- **Dentro del taller trabaja libre**: edita archivos y hace commits sin preguntar. Lo que
+  no puede hacer ahí tampoco: cambiar los remotos o la configuración de git, borrar con
+  `rm -r`, descartar cambios con `reset --hard` o con `git checkout <archivo>`, ni tocar
+  nada que se llame `.git`.
+- **Libre quiere decir conocido.** `git` solo corre sin preguntar desde la raíz de un taller
+  y con opciones de una lista corta, escritas enteras. git acepta abreviaturas y valores
+  pegados (`--exe` por `--exec`, `-x<comando>`), así que en vez de vigilar las opciones
+  peligrosas se admiten solo las conocidas; cualquier otra pide aprobación. Lo mismo con
+  `cp`, `mv`, `mkdir`, `touch` y `rm`.
+- **Salir del taller pide aprobación.** `git push` te muestra el comando y, debajo, qué
+  commits y qué archivos salen: lo calcula Kage a partir del repo, no lo cuenta el agente.
+  Por eso la subida va sola en su comando: si viniera junto a un `git commit`, ese commit
+  saldría sin haberse mostrado. Abrir el PR (`gh pr create`, como borrador) es otra
+  aprobación.
+- **Hay destinos prohibidos.** No sube a `main`, `master`, `develop`, `dev`, `trunk`,
+  `production`, `prod`, `staging` ni `release` (más las de `github.protected_branches`), no
+  sube etiquetas, no fuerza un push (tampoco con `--force-with-lease`) y no fusiona. El
+  cambio llega por un PR. Tampoco se ejecuta un `git push` que no diga a qué rama sube, que
+  use comodines, que vaya a una dirección en vez de a un remoto del repo, o que venga
+  detrás de otro programa (`timeout`, `env`, `bash -c`): lo que apruebas tiene que leerse
+  en el comando.
+- **Sobre un PR que ya existe**, el taller parte de la rama de ese PR y sube a ella. Si el
+  PR viene de un fork, no puede: propone los cambios en un PR aparte. Al reabrirlo se pone
+  al día con lo que otros hayan subido; si tenía commits propios sin subir, los conserva y
+  avisa de cuántos le faltan.
+- **Los enlaces simbólicos llegan como texto.** En el clon de Kage, un enlace del repo se
+  deja como un archivo con la ruta a la que apunta. Así una rama ajena no puede dejar en el
+  taller un enlace hacia tus carpetas.
+- **Los hooks no corren.** En el clon de Kage están apagados, así que una rama ajena no
+  ejecuta nada al hacer commit. Correr las pruebas del proyecto sí ejecuta su código: pide
+  aprobación cada vez, salvo lo que liberes en `permissions.allow`.
+
+Lo que el agente escribe sin preguntar se limita a `state/work/talleres/`. En su propia
+zona podría fabricar una carpeta con forma de repo y una configuración que ejecute
+programas. Por eso `git` no corre ahí fuera de la raíz de un taller, ni para leer, y lo
+hace con `safe.bareRepository=explicit`. Kage aplica lo mismo a su propio `git`: antes de
+lanzarlo en la carpeta de un taller comprueba que sigue siendo un worktree de su clon.
+
+Para que funcione, el repo tiene que estar en `repos` del perfil con `github: dueño/repo`
+(y `path` si tienes un clon). Los commits se firman con `github.commit_name` y
+`github.commit_email`; si faltan, con la identidad de git de la máquina.
+
+Un taller queda abierto hasta que se cierra: el agente puede retomarlo en otra orden del
+mismo hilo. Cerrarlo conserva la rama y sus commits, y se niega si hay cambios sin
+confirmar.
+
 ## Disparadores
 
 Trabajos que Kage lanza solo, sin que nadie se los pida. Corren dentro de `kage slack` y
@@ -260,6 +333,8 @@ triggers:
   mencionaron. Si a esa hora Kage estaba apagado, lo manda al arrancar ese mismo día.
 
 Detrás de un disparador no hay nadie que pueda aprobar: sus trabajos son de solo lectura.
+Tampoco abren talleres ni escriben en ellos: leen lo que otros escribieron, y lo que haya
+que cambiar lo dejan dicho.
 Pero el mensaje que recibes abre un hilo, y **responder en ese hilo continúa la sesión**,
 ya contigo delante: «publícala como comentario» te pide la aprobación como siempre.
 

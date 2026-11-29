@@ -15,6 +15,7 @@ from core.notes import MemoryStore
 from core.permissions import (
     ApprovalRequest,
     ApprovalResponse,
+    Level,
     PermissionGate,
     read_only_approver,
 )
@@ -135,7 +136,7 @@ def test_options_isolate_the_engine_and_set_limits(acme, layout, settings) -> No
     assert options.setting_sources == []  # nada del disco del usuario
     assert options.strict_mcp_config is True
     assert options.permission_mode == "default"
-    assert options.tools == ["Read", "Grep", "Glob", "Bash", "ToolSearch"]
+    assert options.tools == ["Read", "Grep", "Glob", "Bash", "ToolSearch", "Edit", "Write"]
     assert (options.max_turns, options.max_budget_usd) == (25, 2.5)
     assert options.model == "modelo-base"
     assert options.resume is None
@@ -444,3 +445,49 @@ def test_gate_is_read_only_by_default(acme, layout, settings) -> None:
     job = Job(make_request(acme, layout, settings), "s")
     assert job.request.approver is read_only_approver
     assert isinstance(job.gate, PermissionGate)
+
+
+def test_approved_commands_start_in_the_work_folder() -> None:
+    """Lo que se decide leyendo las rutas desde una carpeta tiene que correr desde ahí."""
+    workdir = Path("/datos de kage/work")
+    pinned = agent._pinned("Bash", {"command": "echo x > nota.txt", "timeout": 5}, workdir)
+    assert pinned == {
+        "command": "builtin cd -- '/datos de kage/work' || exit 97\necho x > nota.txt",
+        "timeout": 5,
+    }
+    write = {"file_path": "/x/y", "content": "z"}
+    assert agent._pinned("Write", write, workdir) is write
+    assert agent._pinned("Bash", {"command": None}, workdir) == {"command": None}
+
+
+def test_engine_env_keeps_git_quiet_and_each_command_at_home(acme) -> None:
+    env = agent._engine_env(acme)
+    assert env["CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR"] == "1"
+    assert env["GIT_EDITOR"] == "true" and env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["GIT_CONFIG_PARAMETERS"] == "'safe.bareRepository=explicit'"
+
+
+async def _yes(request) -> ApprovalResponse:
+    return ApprovalResponse(True)
+
+
+def test_a_job_nobody_watches_gets_no_workshop(acme, layout, settings) -> None:
+    """Un disparador lee lo que otros escribieron: sin nadie mirando, no escribe ni en un taller."""
+    memory = MemoryStore(layout.personal_memory_dir, acme.memory_dir, acme.name)
+    alone = plan_job(make_request(acme, layout, settings), memory=memory)
+    assert not alone.policy.free_writes and "taller" not in alone.policy.own_servers
+    assert "mcp__taller__*" not in alone.policy.allow_rules()
+    assert "Tampoco hay talleres" in alone.user_message
+    shop = acme.workdir / "talleres" / "api-x"
+    shop.mkdir(parents=True)
+    (shop / ".git").write_text("gitdir: /en/otra/parte\n")
+    write = {"file_path": str(shop / "nota.txt"), "content": "x"}
+    assert alone.policy.classify("Write", write).level is Level.ASK
+    for command in (f"git -C {shop} commit -m x", f"mkdir {shop}/sub", f"echo x > {shop}/f"):
+        assert alone.policy.classify("Bash", {"command": command}).level is Level.ASK, command
+    assert alone.policy.classify("Bash", {"command": f"git -C {shop} status"}).level is Level.FREE
+
+    watched = plan_job(make_request(acme, layout, settings, approver=_yes), memory=memory)
+    assert watched.policy.free_writes and "taller" in watched.policy.own_servers
+    assert watched.policy.classify("Write", write).level is Level.FREE
+    assert "Tampoco hay talleres" not in watched.user_message

@@ -34,10 +34,9 @@ EffortLevel = Literal["low", "medium", "high", "xhigh", "max"]
 WEEKDAYS = ("lun", "mar", "mie", "jue", "vie", "sab", "dom")
 MEMBER_ID = re.compile(r"[UW][A-Z0-9]{2,}")
 
-# Herramientas base del agente. Ninguna escribe archivos: lo que escribe fuera de la
-# memoria (comentar un PR, crear una tarea) pasa por Bash o por un servidor MCP, y pide
-# aprobación.
-DEFAULT_TOOLS = ("Read", "Grep", "Glob", "Bash", "ToolSearch")
+# Herramientas base del agente. `Edit` y `Write` solo escriben sin preguntar dentro de un
+# taller (`core.workspace`); en cualquier otro sitio la política las frena.
+DEFAULT_TOOLS = ("Read", "Grep", "Glob", "Bash", "ToolSearch", "Edit", "Write")
 
 
 class ProfileError(Exception):
@@ -58,6 +57,12 @@ class Limits(_Model):
 class GitHub(_Model):
     org: str | None = None
     default_repo: str | None = None
+    # Con qué nombre y correo firma el agente los commits que hace en un taller. Si
+    # faltan, vale la identidad de git de la máquina.
+    commit_name: str | None = None
+    commit_email: str | None = None
+    # Ramas a las que el agente nunca sube directamente, además de las habituales.
+    protected_branches: tuple[str, ...] = ()
 
     @field_validator("default_repo")
     @classmethod

@@ -2,7 +2,8 @@
 
 Toda acción del agente cae en uno de tres niveles:
 
-- LIBRE: leer (código, PRs, tareas, docs). Se ejecuta sin preguntar.
+- LIBRE: leer (código, PRs, tareas, docs) y escribir dentro de un taller, que es una
+  copia de trabajo del propio agente. Se ejecuta sin preguntar.
 - APROBACIÓN: escribir fuera de la memoria (comentar un PR, crear tareas, `git push`…).
   Se muestra la acción exacta a una persona y se espera su sí o no.
 - NUNCA: fusionar PRs, desplegar, borrar ramas o datos, producción. No se ejecuta.
@@ -23,12 +24,14 @@ import fnmatch
 import json
 import os
 import re
+import sys
 import unicodedata
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from core.profile import LoadedProfile
 
@@ -95,32 +98,51 @@ class Token:
 
     text: str
     op: bool = False
-    dynamic: bool = False  # contiene algo que el shell expande: $x, $(…), `…`, {a,b}
+    dynamic: bool = False  # contiene algo que el shell expande: $x, $(…), `…`, {a,b}, =cmd
     glob: bool = False  # contiene *, ? o [ sin comillas
+    comment: bool = False  # el texto de un comentario, sin la almohadilla
 
 
 _OPERATOR_CHARS = ";&|<>"
+# Del más largo al más corto. Cada operador es una pieza aparte: en `true;>/dev/null rm x`
+# hay un separador y una redirección, y lo que sigue es otro comando. Leídos como un solo
+# operador, ese `rm` pasaría por un argumento de `true`.
+_OPERATORS = (
+    "&>>", ">>&", ">>|", "<<<", "<<-", ";;&",
+    "&>", ">&", ">>", ">|", "<<", "<>", "<&", "&&", "||", "|&", ";;", ";&", ";|", "&|", "&!",
+    ">", "<", ";", "&", "|",
+)  # fmt: skip
 
 
 def lex(command: str) -> list[Token] | None:
     """Divide un comando en palabras y operadores, como lo haría el shell.
 
-    Devuelve None si el comando no se puede analizar (comillas sin cerrar, etc.).
-    Es un analizador propio y no `shlex` porque aquí importa saber qué quedó dentro
-    de comillas: `shlex` trata `#` y los saltos de línea distinto del shell, y esa
-    diferencia serviría para esconder un comando.
+    Devuelve None si el comando no se puede analizar (comillas sin cerrar, etc.) o si
+    lleva algo que bash y zsh leen distinto. Es un analizador propio y no `shlex` porque
+    aquí importa saber qué quedó dentro de comillas: `shlex` trata `#` y los saltos de
+    línea distinto del shell, y esa diferencia serviría para esconder un comando.
     """
+    if any((ord(char) < 32 and char not in "\n\t") or char == "\x7f" for char in command):
+        # Un retorno de carro u otro carácter de control: a la vista parece un espacio,
+        # y para el shell es parte de una palabra.
+        return None
     tokens: list[Token] = []
     buffer: list[str] = []
-    started = dynamic = glob = False
+    started = dynamic = glob = quoted = equals = False
     index, length = 0, len(command)
 
-    def flush() -> None:
-        nonlocal started, dynamic, glob
-        if started:
-            tokens.append(Token("".join(buffer), dynamic=dynamic, glob=glob))
+    def reset() -> None:
+        nonlocal started, dynamic, glob, quoted, equals
         buffer.clear()
-        started = dynamic = glob = False
+        started = dynamic = glob = quoted = equals = False
+
+    def flush() -> None:
+        if started:
+            text = "".join(buffer)
+            # En zsh, `=nombre` al empezar una palabra se cambia por la ruta de ese programa.
+            expands = dynamic or (equals and len(text) > 1)
+            tokens.append(Token(text, dynamic=expands, glob=glob))
+        reset()
 
     while index < length:
         char = command[index]
@@ -129,14 +151,14 @@ def lex(command: str) -> list[Token] | None:
                 return None
             if command[index + 1] != "\n":  # barra + salto de línea: continuación
                 buffer.append(command[index + 1])
-                started = True
+                started = quoted = True
             index += 2
         elif char == "'":
             end = command.find("'", index + 1)
             if end < 0:
                 return None
             buffer.append(command[index + 1 : end])
-            started = True
+            started = quoted = True
             index = end + 1
         elif char == '"':
             index += 1
@@ -156,8 +178,8 @@ def lex(command: str) -> list[Token] | None:
                     dynamic = True
                 buffer.append(inner)
                 index += 1
-            started = True
-        elif char in " \t\r":
+            started = quoted = True
+        elif char in " \t":
             flush()
             index += 1
         elif char == "\n":
@@ -166,23 +188,34 @@ def lex(command: str) -> list[Token] | None:
             index += 1
         elif char == "#" and not started:
             end = command.find("\n", index)
-            index = length if end < 0 else end
+            end = length if end < 0 else end
+            tokens.append(Token(command[index + 1 : end], op=True, comment=True))
+            index = end
         elif char in "()":
             flush()
             tokens.append(Token(char, op=True))
             index += 1
         elif char in _OPERATOR_CHARS:
-            flush()
-            end = index
-            while end < length and command[end] in _OPERATOR_CHARS:
-                end += 1
-            tokens.append(Token(command[index:end], op=True))
-            index = end
+            operator = next(op for op in _OPERATORS if command.startswith(op, index))
+            numbered = operator[0] in "<>" and re.fullmatch(r"[0-9]", "".join(buffer))
+            if started and not quoted and numbered:
+                # Era el número del descriptor: `2>archivo`. Solo con una cifra (para zsh,
+                # `22>archivo` es el comando `22`) y no ante `&>`, que no lleva número.
+                reset()
+            else:
+                flush()
+            index += len(operator)
+            if ">" in operator and command.startswith("!", index):
+                # `>!` es de zsh. En bash, lo que sigue al `>` sería el nombre del archivo.
+                return None
+            tokens.append(Token(operator, op=True))
         else:
             if char in "$`{}":
                 dynamic = True
             elif char in "*?[":
                 glob = True
+            elif char == "=" and not started:
+                equals = True
             buffer.append(char)
             started = True
             index += 1
@@ -195,12 +228,15 @@ class SimpleCommand:
     words: list[Token] = field(default_factory=list)
     writes: list[Token] = field(default_factory=list)
     reads: list[Token] = field(default_factory=list)
+    before: str = ""  # el operador que lo precede (`&&`, `|`, `;`…); vacío si es el primero
+    after: str = ""  # el operador que lo sigue; vacío si es el último
 
 
 @dataclass
 class ParsedCommand:
     commands: list[SimpleCommand]
     complex: bool = False  # subshells, here-docs, sustitución de procesos
+    comments: list[str] = field(default_factory=list)
 
 
 def parse(command: str) -> ParsedCommand | None:
@@ -209,6 +245,7 @@ def parse(command: str) -> ParsedCommand | None:
     if tokens is None:
         return None
     commands: list[SimpleCommand] = []
+    comments: list[str] = []
     current = SimpleCommand()
     is_complex = False
     index = 0
@@ -218,9 +255,12 @@ def parse(command: str) -> ParsedCommand | None:
         if not token.op:
             current.words.append(token)
             continue
-        if token.text in "()":
+        if token.comment:
+            comments.append(token.text)
+            continue
+        if token.text in ("(", ")"):
             is_complex = True
-        elif ">" in token.text or "<" in token.text:
+        elif "<" in token.text or ">" in token.text:
             if index >= len(tokens):
                 return None
             target = tokens[index]
@@ -230,20 +270,34 @@ def parse(command: str) -> ParsedCommand | None:
             index += 1
             if token.text.startswith("<<"):
                 is_complex = True  # here-doc o here-string
-            elif token.text.endswith("&") and re.fullmatch(r"\d+|-", target.text):
-                pass  # duplicar un descriptor: 2>&1
-            elif "<" in token.text:
+            elif token.text.endswith("&") and target.text.startswith("-") and target.text != "-":
+                # Para bash, `>& -sh guion` es `>&-` (cerrar la salida) y el comando `sh guion`.
+                return None
+            elif token.text in (">&", "<&") and re.fullmatch(r"\d+|-", target.text):
+                pass  # duplicar o cerrar un descriptor: 2>&1. Con `>>&` siempre es un archivo.
+            elif ">" in token.text:
+                # También `<>`, que abre para leer y escribir: `echo x 1<>archivo` escribe.
+                if target.text != "/dev/null":
+                    current.writes.append(target)
+            else:
                 current.reads.append(target)
-            elif target.text != "/dev/null":
-                current.writes.append(target)
             continue
-        if current.words or current.writes or current.reads:
+        filled = bool(current.words or current.writes or current.reads)
+        if token.text == "\n" and not filled:
+            continue  # un salto de línea tras un operador solo continúa la línea
+        if filled:
+            current.after = token.text
             commands.append(current)
-        current = SimpleCommand()
+        current = SimpleCommand(before=token.text)
     if current.words or current.writes or current.reads:
         commands.append(current)
-    return ParsedCommand(commands, is_complex)
+    return ParsedCommand(commands, is_complex, comments)
 
+
+# Tras estos operadores un comando corre siempre; tras `&&` o `||`, según cómo fue el anterior.
+_UNCONDITIONAL = frozenset({"", ";", "\n", "&", "&|", "&!"})
+# Y con estos detrás corre aparte (en una tubería o en segundo plano): no mueve al shell.
+_DETACHED = frozenset({"|", "|&", "&", "&|", "&!"})
 
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _SAFE_ENV = frozenset({"LANG", "LC_ALL", "LC_CTYPE", "TZ", "NO_COLOR", "CLICOLOR", "COLUMNS"})
@@ -330,27 +384,227 @@ _GIT_BRANCH_FILTERS = frozenset(
     {"-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}
 )
 
-# Comandos que solo leen o transforman texto. La clave es el nombre; el valor, las
-# opciones con las que dejan de ser de solo lectura.
-_READERS: dict[str, frozenset[str]] = {
-    "cat": frozenset(), "head": frozenset(), "tail": frozenset(), "ls": frozenset(),
-    "wc": frozenset(), "nl": frozenset(), "tac": frozenset(), "rev": frozenset(),
-    "grep": frozenset(), "egrep": frozenset(), "fgrep": frozenset(),
-    "rg": frozenset({"--pre", "--pre-glob"}),
-    "sort": frozenset({"-o", "--output"}), "uniq": frozenset(), "cut": frozenset(),
-    "tr": frozenset(), "fold": frozenset(), "column": frozenset(), "comm": frozenset(),
-    "diff": frozenset(), "cmp": frozenset(), "jq": frozenset(),
-    "tree": frozenset({"-o"}), "stat": frozenset(), "du": frozenset(),
-    "file": frozenset({"-m", "-f", "-C", "--magic-file", "--files-from", "--compile"}),
-    "basename": frozenset(), "dirname": frozenset(), "realpath": frozenset(),
-    "readlink": frozenset(), "echo": frozenset(), "printf": frozenset(), "pwd": frozenset(),
-    "date": frozenset({"-s", "--set"}), "true": frozenset(), "false": frozenset(),
-    "test": frozenset(), "[": frozenset(), "which": frozenset(), "type": frozenset(),
-    "md5": frozenset(), "shasum": frozenset(), "sha256sum": frozenset(),
+
+@dataclass(frozen=True)
+class _GitOptions:
+    """Las opciones con las que un subcomando de git hace solo lo que dice su nombre."""
+
+    flags: str = ""  # cortas sin valor
+    valued: str = ""  # cortas cuyo valor va en el argumento siguiente
+    long: tuple[str, ...] = ()  # largas sin valor
+    long_valued: tuple[str, ...] = ()  # largas con valor: `--x=valor` o `--x valor`
+    long_optional: tuple[str, ...] = ()  # largas con valor optativo: `--x` o `--x=valor`
+
+
+def _positionals(tokens: Sequence[Token], allowed: _GitOptions) -> list[Token] | None:
+    """Los argumentos que no son opciones, o None si hay una opción fuera de la lista.
+
+    Las opciones tienen que venir escritas enteras y con su valor aparte. git acepta
+    abreviaturas (`--exe` por `--exec`) y valores pegados (`-x<comando>`), así que
+    comparar con una lista de opciones peligrosas deja pasar sus variantes. Aquí es al
+    revés: lo que no se reconoce letra por letra cuenta como desconocido.
+    """
+    found: list[Token] = []
+    index = 0
+    while index < len(tokens):
+        text = tokens[index].text
+        if text == "--":
+            found += tokens[index + 1 :]
+            break
+        if text.startswith("--"):
+            name, has_value, _ = text.partition("=")
+            if name in allowed.long_valued:
+                index += 0 if has_value else 1  # sin `=`, el valor es el argumento siguiente
+            elif name in allowed.long_optional or (name in allowed.long and not has_value):
+                pass
+            else:
+                return None
+        elif text.startswith("-") and len(text) > 1:
+            letters = text[1:]
+            for position, letter in enumerate(letters):
+                if letter in allowed.flags:
+                    continue
+                if letter in allowed.valued and position == len(letters) - 1:
+                    index += 1  # su valor es el argumento siguiente
+                    continue
+                return None
+        else:
+            found.append(tokens[index])
+        index += 1
+    return found
+
+
+def _abbreviates(arg: str, *options: str) -> bool:
+    """Si un argumento es una de estas opciones largas, entera o abreviada.
+
+    git y las utilidades de GNU aceptan cualquier comienzo que no sea ambiguo, aunque
+    sea de una letra: `--har` es `--hard`, `--recursiv` es `--recursive` y `--o`, `--output`.
+    """
+    name = arg.split("=", 1)[0]
+    return len(name) > 2 and name.startswith("--") and any(o.startswith(name) for o in options)
+
+
+# Dentro de un taller, lo que solo cambia la copia de trabajo o sus commits, con las
+# opciones que no hacen nada más. Cualquier otra opción pide aprobación.
+_GIT_WORKSHOP: dict[str, _GitOptions] = {
+    "add": _GitOptions(
+        "AuvfN", long=("--all", "--update", "--verbose", "--force", "--intent-to-add")
+    ),
+    "commit": _GitOptions(
+        "aqvsn",
+        valued="m",
+        long=("--all", "--amend", "--no-edit", "--allow-empty", "--allow-empty-message",
+              "--quiet", "--verbose", "--signoff", "--no-verify"),
+        long_valued=("--message",),
+    ),
+    "mv": _GitOptions("fkv", long=("--force", "--verbose")),
+    "rm": _GitOptions("rqf", long=("--cached", "--quiet", "--force")),
+    "switch": _GitOptions("q", valued="c", long=("--detach", "--quiet"), long_valued=("--create",)),
+    "checkout": _GitOptions("q", valued="b", long=("--detach", "--quiet")),
+    "merge": _GitOptions(
+        "q",
+        valued="m",
+        long=("--no-ff", "--ff", "--ff-only", "--no-edit", "--squash", "--no-commit", "--abort",
+              "--continue", "--quit", "--quiet"),
+        long_valued=("--message",),
+    ),
+    "rebase": _GitOptions(
+        "q", long=("--abort", "--continue", "--skip", "--quit", "--quiet"), long_valued=("--onto",)
+    ),
+    "cherry-pick": _GitOptions(
+        "xn", long=("--abort", "--continue", "--skip", "--quit", "--no-commit")
+    ),
+    "revert": _GitOptions(
+        "n", long=("--no-edit", "--abort", "--continue", "--skip", "--quit", "--no-commit")
+    ),
+    "stash": _GitOptions(
+        "uqk",
+        valued="m",
+        long=("--include-untracked", "--keep-index", "--quiet"),
+        long_valued=("--message",),
+    ),
+    "fetch": _GitOptions("qpt", long=("--quiet", "--prune", "--tags", "--no-tags")),
+    "pull": _GitOptions("q", long=("--ff-only", "--rebase", "--no-rebase", "--no-edit", "--quiet")),
+    "reset": _GitOptions("q", long=("--soft", "--mixed", "--quiet")),
+    "branch": _GitOptions("m", long=("--move",)),
 }  # fmt: skip
+_STASH_ACTIONS = frozenset({"push", "pop", "apply", "list", "show"})
+# Con cualquier otra opción no se sabe leyendo el comando a dónde sube o qué sube.
+# Tampoco entran `--tags` (sube lo que el comando no nombra) ni `--force-with-lease`
+# (es un push forzado, aunque con red).
+_PUSH_OPTIONS = _GitOptions(
+    "uqvn",
+    long=("--set-upstream", "--quiet", "--verbose", "--dry-run", "--no-verify", "--progress",
+          "--porcelain"),
+)  # fmt: skip
+# Ramas a las que no se sube directamente. Cada perfil puede añadir las suyas.
+PROTECTED_BRANCHES = (
+    "main", "master", "develop", "dev", "trunk", "production", "prod", "staging", "release",
+)  # fmt: skip
+
+
+@dataclass(frozen=True)
+class _Reader:
+    """Un comando que solo lee o transforma texto, y con qué deja de serlo."""
+
+    # Opciones largas que escriben, ejecutan un programa o leen otro archivo. Valen
+    # también abreviadas: `--outp` es `--output`.
+    long: tuple[str, ...] = ()
+    # Sus letras cortas, vayan solas o agrupadas con otras (`-no archivo`).
+    short: str = ""
+    # Letras que llevan un valor, pegado o en el argumento siguiente. Lo que venga detrás
+    # en la misma palabra es ese valor y no más opciones (`-k2`, `-t,`).
+    valued: str = ""
+    # Letras con un valor optativo, que solo puede ir pegado (`-Iseconds`).
+    optional: str = ""
+    # Cuántos argumentos que no son opciones admite. En `uniq` el segundo es la salida.
+    max_operands: int | None = None
+
+
+_PLAIN = _Reader()
+_READERS: dict[str, _Reader] = {
+    "cat": _PLAIN, "head": _PLAIN, "tail": _PLAIN, "ls": _PLAIN, "wc": _PLAIN, "nl": _PLAIN,
+    "tac": _PLAIN, "rev": _PLAIN, "grep": _PLAIN, "egrep": _PLAIN, "fgrep": _PLAIN,
+    # `--pre` y `--hostname-bin` hacen que rg lance el programa que se le indique.
+    "rg": _Reader(long=("--pre", "--pre-glob", "--hostname-bin")),
+    # `--compress-program` lanza un programa; `-o` y `-T` escriben donde se les diga.
+    "sort": _Reader(
+        long=("--output", "--compress-program", "--temporary-directory", "--files0-from",
+              "--random-source"),
+        short="oT",
+        valued="ktS",
+    ),
+    "uniq": _Reader(valued="fsw", max_operands=1),
+    "cut": _PLAIN, "tr": _PLAIN, "fold": _PLAIN, "column": _PLAIN, "comm": _PLAIN,
+    "diff": _PLAIN, "cmp": _PLAIN,
+    # Con `-f` el programa de jq sale de un archivo, y con `-L` carga módulos: no se ve.
+    "jq": _Reader(long=("--from-file", "--library-path"), short="fL"),
+    "tree": _Reader(long=("--output", "--fromfile"), short="o", valued="LPIHT"),
+    "stat": _PLAIN, "du": _PLAIN,
+    "file": _Reader(
+        long=("--magic-file", "--files-from", "--compile"), short="mfC", valued="eFP"
+    ),
+    "basename": _PLAIN, "dirname": _PLAIN, "realpath": _PLAIN, "readlink": _PLAIN,
+    "echo": _PLAIN, "printf": _PLAIN, "pwd": _PLAIN,
+    "date": _Reader(long=("--set", "--file"), short="sf", valued="dr", optional="I"),
+    "true": _PLAIN, "false": _PLAIN, "test": _PLAIN, "[": _PLAIN, "which": _PLAIN,
+    "type": _PLAIN, "md5": _PLAIN, "shasum": _PLAIN, "sha256sum": _PLAIN,
+}  # fmt: skip
+# En `jq`, `env` y `$ENV` dan el entorno entero del proceso. `.env` y `{env: …}` son datos.
+_JQ_ENV = re.compile(r"(?<![\w.\"'])env\b(?!\s*:)|\$ENV\b")
+# En las lecturas de git: opciones que escriben un archivo, lanzan un programa o leen
+# fuera del repo. `--upload-pack` y `-O<programa>` ejecutan lo que se les dé.
+_GIT_READ_RISKY = (
+    "--output", "--no-index", "--open-files-in-pager", "--upload-pack", "--exec", "--contents",
+    "--ext-diff",
+)  # fmt: skip
+# Sus letras cortas: las que lanzan un programa y las que llevan un valor detrás.
+_GIT_READ_SHORT = {"grep": ("O", "efABCm"), "ls-remote": ("u", "o")}
+_LS_REMOTE_OPTIONS = _GitOptions(
+    "htq",
+    valued="o",
+    long=("--heads", "--branches", "--tags", "--refs", "--quiet", "--exit-code", "--get-url",
+          "--symref"),
+    long_valued=("--sort", "--server-option"),
+)  # fmt: skip
+_GIT_TAG_LIST = frozenset(
+    {
+        "-l", "--list", "--sort", "--contains", "--no-contains", "--merged", "--no-merged",
+        "--points-at", "--format", "--column", "--no-column", "-i", "--ignore-case", "--color",
+        "--no-color",
+    }
+)  # fmt: skip
+_GIT_TAG_FILTERS = frozenset(
+    {"-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}
+)
+_GIT_CONFIG_READ = frozenset({"--get", "--get-all", "--get-regexp", "--list", "-l", "get", "list"})
+_GIT_CONFIG_SCOPES = frozenset(
+    {
+        "--local", "--global", "--system", "--worktree", "--show-origin", "--show-scope",
+        "--name-only", "-z", "--null", "--includes", "--all",
+    }
+)  # fmt: skip
+# El nombre de un remoto (`origin`), no una dirección: sin `/` ni `:`.
+_REMOTE_NAME = re.compile(r"[A-Za-z0-9][\w.-]*")
+_BRANCH_NAME = re.compile(r"(?!-)[\w./-]+")
+# Lo que sube un `git push`: una rama, o `origen:destino`. Sin comodines ni `+`.
+_REFSPEC = re.compile(r"[\w./-]+(:[\w./-]+)?")
 _SED_PRINT = re.compile(r"^(\d+|\$|/[^/]*/)(,(\d+|\$|\+\d+|/[^/]*/))?[pq=]$")
-_AWK_UNSAFE = re.compile(r"system|getline|[|>]|close\s*\(|ENVIRON")
+# Con `ARGV` un programa de awk elige qué archivos lee; con `@` carga código o llama a
+# una función por su nombre.
+_AWK_UNSAFE = re.compile(
+    r"system|getline|[|>@]|close\s*\(|ENVIRON|ARGV|ARGC|SYMTAB|FUNCTAB|PROCINFO"
+)
 _RECURSIVE_READERS = frozenset({"grep", "egrep", "fgrep", "rg", "find", "tree", "du", "ls"})
+_WRAPPERS = frozenset({"command", "builtin", "nohup", "time", "nice", "timeout", "stdbuf", "xargs"})
+# Comandos con reglas de «nunca»: se buscan también detrás de un programa desconocido.
+_GUARDED_COMMANDS = frozenset(
+    {
+        "git", "gh", "rm", "sudo", "doas", "su", "dd", "shred", "kubectl", "helm", "terraform",
+        "tofu", "pulumi", "docker", "aws", "gcloud", "az", "npm", "pnpm", "yarn", "cargo", "bun",
+    }
+)  # fmt: skip
+_GITHUB_HOSTS = frozenset({"github.com", "api.github.com", "uploads.github.com"})
 _FIND_EXEC = frozenset(
     {
         "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls",
@@ -373,13 +627,31 @@ _NEVER_RAW = (
         re.compile(r"\bgit\s+push\b[^|;&\n]*\s(--force(?!-with-lease)|-f|--delete|--mirror)\b"),
         "git push destructivo",
     ),
-    (re.compile(r"\brm\s+-[A-Za-z]*[rRf]"), "borrado recursivo o forzado"),
+    (
+        # `docker rm -f` y `docker image rm -f` quitan contenedores e imágenes, no archivos.
+        re.compile(
+            r"(?<!docker )(?<!podman )(?<!compose )(?<!image )(?<!container )(?<!volume )"
+            r"(?<!network )\brm\s+-[A-Za-z]*[rRf]"
+        ),
+        "borrado recursivo o forzado",
+    ),
     (re.compile(r"\bgit\s+(clean\b|reset\s+--hard\b)"), "descartar cambios locales"),
+    # Una subida que no se reconoció como tal: va detrás de un programa que no se conoce.
+    (re.compile(r"\bgit\b[^|;&\n]*\spush\s"), "git push detrás de otro comando"),
 )
+# Programas cuyo primer argumento es un subcomando o un tema, no otro programa.
+_MULTI_TOOLS = frozenset(
+    {
+        "docker", "podman", "kubectl", "helm", "man", "apt", "apt-get", "apt-cache", "brew",
+        "dnf", "yum", "pacman", "pip", "pip3", "uv", "npm", "pnpm", "yarn", "cargo", "go",
+        "systemctl", "journalctl", "snap", "flatpak", "info", "tldr", "whatis", "apropos",
+    }
+)  # fmt: skip
 
 _SECRET_FILE = re.compile(
     r"^(\.env(\..+)?|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.claude\.json"
-    r"|\.credentials\.json|id_(rsa|dsa|ecdsa|ed25519)(\..+)?)$"
+    r"|\.credentials\.json|id_(rsa|dsa|ecdsa|ed25519)(\..+)?)$",
+    re.I,  # `.ENV` es `.env` donde el disco no distingue mayúsculas, y aquí sobra prudencia
 )
 _HOME_SECRETS = (
     ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".config/gh", ".config/anthropic",
@@ -391,8 +663,38 @@ def is_secret_filename(name: str) -> bool:
     return bool(_SECRET_FILE.match(name))
 
 
+# En macOS y Windows el disco no distingue mayúsculas: `Profiles/Otro` y `profiles/otro`
+# son la misma carpeta, y una regla que compare las rutas letra por letra se podría
+# esquivar cambiando una mayúscula.
+_FOLD_CASE = sys.platform in ("darwin", "win32")
+
+
+def _parts(path: Path) -> tuple[str, ...]:
+    return tuple(part.casefold() for part in path.parts) if _FOLD_CASE else path.parts
+
+
 def _inside(path: Path, roots: Iterable[Path]) -> bool:
-    return any(path == root or root in path.parents for root in roots)
+    parts = _parts(path)
+    return any(parts[: len(root)] == root for root in map(_parts, roots))
+
+
+def _git_internal(path: Path) -> bool:
+    """Si una ruta pasa por un `.git`, se escriba como se escriba."""
+    return any(_dot_git(part) for part in path.parts)
+
+
+def _dot_git(part: str) -> bool:
+    # Hay discos que ignoran caracteres invisibles o los puntos y espacios del final, y
+    # que guardan además un nombre corto (`GIT~1`): para ellos todo eso es `.git`.
+    plain = "".join(char for char in part if unicodedata.category(char) != "Cf")
+    return plain.rstrip(". ").casefold() in (".git", "git~1")
+
+
+# Opciones cortas con las que `cp`, `mv`, `mkdir` y `touch` siguen haciendo solo lo que
+# dice su nombre. Fuera de estas hay sorpresas: `cp -l` crea un enlace duro, y escribir
+# en él cambiaría el archivo original aunque esté en una carpeta del usuario.
+_FILE_COMMAND_FLAGS = {"cp": "pnvfu", "mv": "nvfu", "mkdir": "pv", "touch": "acm"}
+_FILE_COMMAND_LONG = frozenset({"--verbose", "--no-clobber", "--force", "--update", "--parents"})
 
 
 @dataclass(frozen=True)
@@ -403,14 +705,6 @@ class McpRules:
     deny: tuple[str, ...] = ()
 
 
-# Lo que la política base deja libre en el motor (el resto de lecturas las decide
-# `Policy.classify` cuando el motor pregunta).
-_BASE_ALLOW_RULES = (
-    "Bash(gh pr view *)", "Bash(gh pr diff *)", "Bash(gh pr list *)", "Bash(gh pr checks *)",
-    "Bash(gh pr status *)", "Bash(gh issue view *)", "Bash(gh issue list *)",
-    "Bash(gh repo view *)", "Bash(gh run view *)", "Bash(gh run list *)",
-    "Bash(gh release view *)", "Bash(gh release list *)", "Bash(gh search *)",
-)  # fmt: skip
 _BASE_DENY_RULES = (
     "Bash(gh pr merge *)", "Bash(gh repo delete *)", "Bash(gh release delete *)",
     "Bash(gh auth token *)", "Bash(git push --force *)", "Bash(git push -f *)",
@@ -430,13 +724,32 @@ _FILE_WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 _HARMLESS_TOOLS = frozenset({"ToolSearch", "TodoWrite"})
 
 
+@dataclass
+class _Shell:
+    """Lo que se va sabiendo del shell mientras se recorre un comando."""
+
+    cwd: Path
+    # Falso detrás de un envoltorio (`timeout`, `env`, `bash -c`…): ahí un `cd` no mueve
+    # al shell de fuera y un `git push` no es el comando que se ve.
+    direct: bool = True
+    # Si el comando anterior fue un `cd` que funciona: tras él, `&& cd otra` es seguro.
+    after_cd: bool = False
+    # Subidas válidas encontradas: de qué carpeta y qué ramas.
+    pushes: list[tuple[Path, list[str]]] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class Policy:
     """Clasifica cada acción en libre, con aprobación o nunca."""
 
     workdir: Path
     read_roots: tuple[Path, ...]
+    # Carpetas del propio agente donde escribir es libre: sus talleres.
+    write_roots: tuple[Path, ...] = ()
+    # Falso en un trabajo sin nadie delante: ahí ni en los talleres se escribe sin preguntar.
+    free_writes: bool = True
     protected_dirs: tuple[Path, ...] = ()
+    protected_branches: tuple[str, ...] = PROTECTED_BRANCHES
     # Carpetas legibles aunque estén bajo una ruta de credenciales del usuario: ahí
     # deja el motor las salidas largas de las herramientas de esta misma sesión.
     trusted_dirs: tuple[Path, ...] = ()
@@ -480,7 +793,11 @@ class Policy:
         if text.startswith("-") and "=" in text:
             pieces = [text.split("=", 1)[1]]
         elif text.startswith("-"):
-            return []
+            # `-F/ruta`: una opción corta con su valor pegado.
+            stuck = re.match(r"^-[A-Za-z]([/~.].+)$", text)  # `-d/` es un separador
+            if not stuck:
+                return []
+            pieces = [stuck.group(1)]
         # `campo=@archivo` y `@archivo` (gh api, curl): el contenido del archivo se envía.
         attached = re.search(r"(?:^|=)@(.+)$", pieces[0])
         if attached:
@@ -515,9 +832,13 @@ class Policy:
         return _ask("herramienta sin regla de lectura")
 
     def allow_rules(self) -> list[str]:
-        """Reglas que el motor aprueba sin preguntar (nivel libre)."""
-        rules = list(_BASE_ALLOW_RULES)
-        rules += [f"mcp__{server}__*" for server in sorted(self.own_servers)]
+        """Reglas que el motor aprueba sin preguntar: herramientas propias y las del perfil.
+
+        Los comandos de shell no entran aquí. Una regla del motor compara el comienzo
+        del comando, así que `gh pr view *` dejaría pasar también las variantes que la
+        política no da por libres. Esos los decide `classify`, uno por uno.
+        """
+        rules = [f"mcp__{server}__*" for server in sorted(self.own_servers)]
         for server, server_rules in self.mcp.items():
             rules += [f"mcp__{server}__{pattern}" for pattern in server_rules.allow]
         rules += self.extra_allow
@@ -580,11 +901,60 @@ class Policy:
         return decision
 
     def _classify_file_write(self, tool_input: Mapping[str, Any]) -> Decision:
-        for path in self._file_paths("Write", tool_input):
-            reason = self.protected_reason(path)
-            if reason:
-                return _never(f"{path} {reason}")
-        return _ask("escribe un archivo")
+        paths = self._file_paths("Write", tool_input)
+        if not paths:
+            return _ask("escribe un archivo")
+        decision = _free()
+        for path in paths:
+            decision = _worst(decision, self.write_decision(path))
+        return decision
+
+    def write_decision(self, path: Path) -> Decision:
+        """Nivel de escribir en una ruta ya resuelta.
+
+        Dentro de un taller es libre. En una carpeta del usuario (un clon, un directorio
+        de lectura, la memoria) no se hace nunca: el código se cambia en un taller.
+        """
+        reason = self.protected_reason(path)
+        if reason:
+            return _never(f"{path} {reason}")
+        if _git_internal(path):
+            # Reescribir `.git` cambiaría a qué repo apunta un taller o qué ejecuta git.
+            return _never(f"{path} es parte de los datos internos de git")
+        if _inside(path, self.write_roots):
+            if self.free_writes:
+                return _free()
+            return _ask(
+                f"escribe en {path}, y este trabajo corre sin nadie delante", understood=True
+            )
+        if _inside(path, [self.workdir]):
+            return _ask(f"escribe en {path}, fuera de los talleres", understood=True)
+        if _inside(path, self.read_roots):
+            return _never(
+                f"{path} está en una carpeta del usuario",
+                "El código se cambia en un taller: ábrelo con `mcp__taller__abrir` y escribe "
+                "ahí. La memoria se guarda con sus propias herramientas.",
+            )
+        return _ask(f"escribe en {path}", understood=True)
+
+    def push_dir(self, command: str) -> Path | None:
+        """Carpeta del repo desde la que un comando hace `git push`, si lo hace."""
+        info = self.push_info(command)
+        return info[0] if info else None
+
+    def push_info(self, command: str) -> tuple[Path, list[str]] | None:
+        """De dónde sube un `git push` y qué sube: la carpeta del repo y las ramas locales.
+
+        Sale del mismo recorrido que clasifica el comando, así que lo que se le enseña a
+        quien aprueba es lo que la política entendió, no una segunda lectura.
+        """
+        parsed = parse(command)
+        if parsed is None:
+            return None
+        shell = _Shell(self.workdir)
+        for simple in parsed.commands:
+            self._classify_simple(simple, shell, 0)
+        return shell.pushes[0] if len(shell.pushes) == 1 else None
 
     # ------------------------------------------------------------- Bash
 
@@ -601,18 +971,38 @@ class Policy:
                 return _never(f"{directory} pertenece a otro perfil")
 
         parsed = parse(command)
+        # Dentro de `bash -c` o de una sustitución ya no es el comando que se ve arriba.
+        shell = _Shell(base, direct=depth == 0)
+        others = 0
         if parsed is None:
             decision = _ask("no se pudo analizar el comando")
         else:
             decision = _free()
-            cursor = [base]
             for simple in parsed.commands:
-                decision = _worst(decision, self._classify_simple(simple, cursor, depth))
+                pushes = len(shell.pushes)
+                decision = _worst(decision, self._classify_simple(simple, shell, depth))
+                if len(shell.pushes) == pushes and not _only_cd(simple):
+                    others += 1
             if parsed.complex:
                 decision = _noting(decision, "usa subshells, here-docs o sustituciones")
+            for comment in parsed.comments:
+                # Un shell interactivo puede no tratar `#` como comentario. Si lo que
+                # viene detrás lleva operadores, se mira como si fuera a ejecutarse.
+                if re.search(r"[;&|`]|\$\(", comment):
+                    hidden = self._classify_bash(comment, shell.cwd, depth + 1)
+                    if hidden.level is Level.NEVER:
+                        return hidden
+                    decision = _noting(decision, "lleva operadores del shell en un comentario")
 
         if decision.level is Level.NEVER:
             return decision
+        if shell.pushes and (others or len(shell.pushes) > 1 or (parsed and parsed.complex)):
+            # Lo que se muestra al aprobar una subida se calcula antes de ejecutar nada: si
+            # el mismo comando hace un commit primero, ese commit saldría sin haberse visto.
+            return _never(
+                "git push junto con otros comandos",
+                "Sube en un comando aparte, solo con el `git push` (como mucho, un `cd` antes).",
+            )
         # Lo que el shell ejecutaría dentro del comando, respetando las comillas: el texto
         # de un comentario entre comillas simples puede llevar acentos graves.
         for inner in _nested_commands(command):
@@ -632,27 +1022,37 @@ class Policy:
                     return _never(label)
         return decision
 
-    def _classify_simple(self, simple: SimpleCommand, cursor: list[Path], depth: int) -> Decision:
-        base = cursor[0]
+    def _classify_simple(self, simple: SimpleCommand, shell: _Shell, depth: int) -> Decision:
+        base = shell.cwd  # las redirecciones se abren antes de que el comando cambie de carpeta
         words = list(simple.words)
+        if words and words[0].text == "!":
+            words.pop(0)  # `! comando` lo ejecuta igual: solo le da la vuelta al resultado
         unsafe_env = False
         while words and _ASSIGNMENT.match(words[0].text):
             name = words[0].text.split("=", 1)[0]
             unsafe_env = unsafe_env or name not in _SAFE_ENV or words[0].dynamic
             words.pop(0)
 
-        decision = self._classify_argv(words, cursor, depth) if words else _free()
-        if unsafe_env and words:
-            decision = _worst(decision, _ask("define variables de entorno para el comando"))
+        is_cd = bool(words) and words[0].text == "cd"
+        sure = simple.before in _UNCONDITIONAL or (simple.before == "&&" and shell.after_cd)
+        if is_cd and not (sure and simple.after not in _DETACHED):
+            # Si este `cd` puede no ejecutarse (va tras un `&&` o un `||`) o no mueve al
+            # shell (va en una tubería o en segundo plano), lo que sigue correría en una
+            # carpeta distinta de la que se lee aquí.
+            decision = _ask("`cd` que puede no ejecutarse o no cambiar de carpeta")
+        else:
+            decision = self._classify_argv(words, shell, depth) if words else _free()
+        shell.after_cd = is_cd and decision.level is Level.FREE
+        if unsafe_env:
+            # También sin comando detrás: tras `PATH=…;` o `HOME=…;`, el `git` de después
+            # ya no es el de siempre ni lee la configuración de siempre.
+            decision = _worst(decision, _ask("define variables de entorno"))
 
         for target in simple.writes:
-            for path in self._candidate_paths(target.text, base) or [
-                self._resolve(target.text, base)
-            ]:
-                reason = self.protected_reason(path)
-                if reason:
-                    return _never(f"{path} {reason}")
-            decision = _worst(decision, _ask(f"escribe en {target.text}", understood=True))
+            if target.dynamic or target.glob:
+                decision = _worst(decision, _ask(f"escribe en {target.text}"))
+                continue
+            decision = _worst(decision, self.write_decision(self._resolve(target.text, base)))
         for source in simple.reads:
             decision = _worst(decision, self._check_read_arg(source, base))
         return decision
@@ -660,11 +1060,15 @@ class Policy:
     def _check_read_arg(self, token: Token, base: Path) -> Decision:
         """Un argumento que puede nombrar un archivo: ¿se puede leer?"""
         decision = _free()
+        # Lo que el shell todavía va a cambiar (un comodín, `$x`, `~otro`) puede acabar
+        # siendo cualquier ruta. Lo demás, si no existe, no hay nada que leer ahí: es el
+        # patrón de una búsqueda (`grep '/api/v1'`) o un nombre equivocado.
+        fixed = not (token.glob or token.dynamic or re.search(r"(^|=)~[^/]", token.text))
         for path in self._candidate_paths(token.text, base):
             reason = self.protected_reason(path)
             if reason:
                 return _never(f"{path} {reason}")
-            if not _inside(path, self.read_roots):
+            if not _inside(path, self.read_roots) and not (fixed and not os.path.lexists(path)):
                 decision = _worst(
                     decision, _ask(f"{path} está fuera de los directorios de lectura")
                 )
@@ -682,10 +1086,8 @@ class Policy:
             recursive = "R" in flags or "--recursive" in args
         else:
             recursive = name in _RECURSIVE_READERS
-        named = False
         for token in rest:
             candidates = self._candidate_paths(token.text, base)
-            named = named or bool(candidates)
             if recursive and any(self._contains_protected(path) for path in candidates):
                 return f"`{name}` recorrería carpetas protegidas desde {token.text}"
             if token.glob and not token.text.startswith("-"):
@@ -694,12 +1096,20 @@ class Policy:
                 start = self._resolve(folder or ".", base)
                 if self._contains_protected(start) or self.protected_reason(start):
                     return f"el comodín {token.text} alcanza carpetas protegidas"
-        if recursive and not named and self._contains_protected(base):
-            return f"`{name}` recorrería carpetas protegidas desde {base}"
+        if recursive and self._contains_protected(base):
+            # Sin una ruta que exista entre lo que recorre, recorrería esta carpeta entera.
+            # El patrón de un `grep` no cuenta, aunque tenga forma de ruta.
+            named = any(
+                os.path.lexists(path)
+                for token in _path_operands(name, rest)
+                for path in self._candidate_paths(token.text, base)
+            )
+            if not named:
+                return f"`{name}` recorrería carpetas protegidas desde {base}"
         return ""
 
-    def _classify_argv(self, words: Sequence[Token], cursor: list[Path], depth: int) -> Decision:
-        base = cursor[0]
+    def _classify_argv(self, words: Sequence[Token], shell: _Shell, depth: int) -> Decision:
+        base = shell.cwd
         name = os.path.basename(words[0].text)
         args = [token.text for token in words[1:]]
         rest = list(words[1:])
@@ -715,7 +1125,20 @@ class Policy:
         if sweep:
             return _never(sweep, "Apunta a un subdirectorio concreto o usa la herramienta Grep.")
 
-        decision = self._dispatch(name, args, rest, cursor, depth)
+        by_path = "/" in words[0].text
+        # Con su ruta delante puede no ser el programa que su nombre dice: `./ls` es el
+        # archivo `ls` de esa carpeta. Se clasifica por si es algo prohibido, pero un `cd`
+        # así no mueve al shell y nada de eso llega a libre.
+        decision = self._dispatch(name, args, rest, replace(shell) if by_path else shell, depth)
+        if decision.level is Level.FREE and by_path:
+            decision = _ask(
+                f"`{words[0].text}` va por su ruta: puede no ser el `{name}` de siempre"
+            )
+        loose = any(token.glob and token.text[:1] in "*?[-" for token in rest)
+        if decision.level is Level.FREE and loose and not _takes_any_names(name):
+            # El shell cambia `*` por los nombres de los archivos, y un archivo puede
+            # llamarse `--pre=sh`: con `./*` ninguno empieza por guion.
+            decision = _ask("un comodín que el shell puede convertir en opciones: usa `./*`")
         if dynamic:
             decision = _noting(
                 decision, "usa expansiones del shell: lo que se ejecuta puede no ser lo que se lee"
@@ -723,9 +1146,9 @@ class Policy:
         return decision
 
     def _dispatch(
-        self, name: str, args: list[str], rest: list[Token], cursor: list[Path], depth: int
+        self, name: str, args: list[str], rest: list[Token], shell: _Shell, depth: int
     ) -> Decision:
-        base = cursor[0]
+        base = shell.cwd
         if name in ("sudo", "doas", "su"):
             return _never("escala privilegios")
         if name == "security":
@@ -737,18 +1160,39 @@ class Policy:
         if name == "gh":
             return _classify_gh(args)
         if name == "git":
-            return self._classify_git(args, base)
+            return self._classify_git(rest, shell)
         if name == "rm":
             flags = "".join(a for a in args if a.startswith("-") and not a.startswith("--"))
-            forced = any(c in flags for c in "rRf") or "--recursive" in args or "--force" in args
+            forced = any(c in flags for c in "rRfd") or any(
+                _abbreviates(a, "--recursive", "--force", "--dir", "--no-preserve-root")
+                for a in args
+            )
             if forced or any(token.glob for token in rest):
                 return _never("borrado recursivo, forzado o con comodines")
-            return _ask("borra archivos", understood=True)
+            if any(a.startswith("-") and a not in ("-v", "--verbose", "--") for a in args):
+                return _ask("`rm` con opciones que no se pueden verificar")
+            targets = [token for token in rest if not token.text.startswith("-")]
+            if not targets or any(token.dynamic for token in targets):
+                return _ask("borra archivos", understood=True)
+            decision = _free()  # un archivo suelto del propio taller se puede quitar
+            for token in targets:
+                decision = _worst(decision, self.write_decision(self._resolve(token.text, base)))
+            if decision.level is Level.ASK:
+                return _ask("borra archivos", understood=True)
+            return decision
+        if name in ("mkdir", "touch", "cp", "mv"):
+            return self._classify_file_command(name, rest, base)
         if name == "cd":
-            target = self._resolve(args[0] if args else "~", base)
+            if len(rest) != 1 or rest[0].dynamic or rest[0].glob or args[0][:1] in ("-", "+"):
+                # `cd -`, `cd -P x`, `cd viejo nuevo`: a dónde va no se lee en el comando.
+                return _ask("`cd` sin una carpeta concreta")
+            target = self._resolve(args[0], base)
             if not _inside(target, self.read_roots):
                 return _ask(f"{target} está fuera de los directorios de lectura")
-            cursor[0] = target
+            if not target.is_dir():
+                # Si el `cd` falla, lo que venga detrás correría en la carpeta anterior.
+                return _ask(f"{target} no es una carpeta que exista")
+            shell.cwd = target
             return _free()
         if name == "find":
             if "-delete" in args:
@@ -761,18 +1205,30 @@ class Policy:
         if name == "awk":
             return self._classify_awk(rest, base)
         if name in _READERS:
-            blocked = _READERS[name]
-            if any(a.split("=", 1)[0] in blocked for a in args):
-                return _ask(f"{name} con una opción que escribe o ejecuta")
+            reader = _READERS[name]
+            risky, operands = _reader_scan(reader, args)
+            if risky:
+                return _ask(f"{name} con una opción que escribe, ejecuta o lee otro archivo")
+            if reader.max_operands is not None and len(operands) > reader.max_operands:
+                return _ask(f"{name} con un archivo de salida")
+            if name == "jq" and any(_JQ_ENV.search(arg) for arg in args):
+                return _ask("jq que lee las variables de entorno")
+            if name == "printf" and args[:1] and args[0].startswith("-v"):
+                # Es como `HOME=…;` escrito de otra manera.
+                return _ask("`printf -v` define una variable del shell")
             return self._classify_reader(rest, base)
         if name in _SHELLS:
             if len(args) >= 2 and args[0] == "-c":
                 return self._classify_bash(args[1], base, depth + 1)
             return _ask("ejecuta un script de shell")
-        if name in ("command", "builtin", "nohup", "time", "nice", "timeout", "stdbuf", "xargs"):
-            return self._classify_wrapper(name, rest, cursor, depth)
+        if name == "eval":
+            # Lo que `eval` ejecuta es su propio texto: se mira como un comando más.
+            inner = self._classify_bash(" ".join(args), base, depth + 1)
+            return _noting(inner, "ejecuta un texto como comando")
+        if name in _WRAPPERS:
+            return self._classify_wrapper(name, rest, shell, depth)
         if name == "env":
-            return _ask("muestra o cambia variables de entorno")
+            return self._classify_env(rest, shell, depth)
         if name == "kubectl":
             verb = next((a for a in args if not a.startswith("-")), "")
             return _never("cambia un clúster") if verb in _KUBECTL_WRITE else _ask("usa kubectl")
@@ -795,7 +1251,32 @@ class Policy:
             return _never("despliegue")
         if positional[:1] == ["deploy"]:
             return _never("despliegue")
-        return _ask(f"`{name}` no está reconocido como comando de solo lectura")
+        return self._unknown(
+            name, rest, shell, depth, f"`{name}` no está reconocido como comando de solo lectura"
+        )
+
+    def _unknown(
+        self, by: str, rest: Sequence[Token], shell: _Shell, depth: int, reason: str
+    ) -> Decision:
+        """Un comando que no se entiende pide aprobación, salvo que envuelva algo prohibido.
+
+        `setsid git push --force origin main` no deja de ser un push forzado por llevar
+        delante un programa que la política no conoce.
+        """
+        index = next((i for i, token in enumerate(rest) if not token.text.startswith("-")), None)
+        # Solo cuenta el primer argumento que no es una opción, y con algo detrás: en
+        # `man sudo` o `docker rm -f web`, `sudo` y `rm` no son programas que se lancen.
+        wraps = (
+            index is not None
+            and index + 1 < len(rest)
+            and by not in _MULTI_TOOLS
+            and os.path.basename(rest[index].text) in _GUARDED_COMMANDS
+        )
+        if wraps:
+            inner = self._classify_argv(rest[index:], replace(shell, direct=False), depth)
+            if inner.level is Level.NEVER:
+                return inner
+        return _ask(reason)
 
     def _classify_reader(self, rest: Sequence[Token], base: Path) -> Decision:
         decision = _free()
@@ -846,75 +1327,309 @@ class Policy:
                 files.append(rest[index])
             index += 1
         if script is None or _AWK_UNSAFE.search(script):
-            return _ask("awk con un programa que puede escribir o ejecutar")
+            return _ask("awk con un programa que puede escribir, ejecutar o leer otros archivos")
         return self._classify_reader(files, base)
 
     def _classify_wrapper(
-        self, name: str, rest: list[Token], cursor: list[Path], depth: int
+        self, name: str, rest: list[Token], shell: _Shell, depth: int
     ) -> Decision:
-        index = 0
-        if name == "command" and rest and rest[0].text in ("-v", "-V"):
+        args = [token.text for token in rest]
+        if name == "command" and args[:1] and args[0] in ("-v", "-V"):
             return _free()
-        if name == "xargs":
-            while index < len(rest) and rest[index].text.startswith("-"):
-                flag = rest[index].text
-                if flag in ("-0", "-r", "-t", "--null", "--no-run-if-empty"):
-                    index += 1
-                elif flag in ("-n", "-P", "-L") and index + 1 < len(rest):
-                    index += 2
-                else:
-                    return _ask("xargs con opciones que no se pueden verificar")
-        else:
-            while index < len(rest) and rest[index].text.startswith("-"):
-                takes_value = rest[index].text in ("-n", "-s", "-k", "--signal", "--kill-after")
-                index += 2 if takes_value else 1
-            if name == "timeout":
-                index += 1  # la duración
+        index = _wrapper_command(name, args)
+        if index is None:
+            # Con una opción mal contada, lo que aquí parece el comando sería su valor, y
+            # el comando de verdad pasaría sin mirar.
+            return self._unknown(
+                name, rest, shell, depth, f"`{name}` con opciones que no se pueden verificar"
+            )
         inner = rest[index:]
         if not inner:
             return _free() if name == "xargs" else _ask(f"{name} sin comando")
-        return self._classify_argv(inner, cursor, depth)
+        if inner[0].text == "cd":
+            # `builtin cd` y `command cd` mueven al shell de verdad; `timeout 5 cd` no hace
+            # nada. En los dos casos, lo que sigue no corre donde se lee aquí.
+            return _ask("`cd` detrás de otro comando")
+        decision = self._classify_argv(inner, replace(shell, direct=False), depth)
+        if name == "xargs" and decision.level is not Level.NEVER:
+            # Los argumentos llegan por la entrada: pueden ser rutas que no se ven aquí u
+            # opciones que cambian lo que hace el comando.
+            return _ask(
+                "`xargs` le pasa al comando argumentos que no se ven aquí: nombra los "
+                "archivos, o usa `grep -r`, `rg` o las herramientas Grep y Glob"
+            )
+        return decision
 
-    def _classify_git(self, args: list[str], base: Path) -> Decision:
-        index = 0
+    def _classify_env(self, rest: list[Token], shell: _Shell, depth: int) -> Decision:
+        """`env [NOMBRE=valor…] comando`: el comando se mira igual que sin `env` delante."""
+        index, changes = 0, False
+        while index < len(rest):
+            text = rest[index].text
+            if _ASSIGNMENT.match(text):
+                safe = text.split("=", 1)[0] in _SAFE_ENV and not rest[index].dynamic
+                changes = changes or not safe
+            elif text in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                changes = True
+                index += 1  # su valor
+            elif text.startswith("-"):
+                changes = True
+            else:
+                break
+            index += 1
+        inner = rest[index:]
+        if not inner:
+            return _ask("muestra o cambia variables de entorno")
+        decision = self._classify_argv(inner, replace(shell, direct=False), depth)
+        if changes:
+            decision = _worst(decision, _ask("cambia el entorno del comando"))
+        return decision
+
+    def _classify_file_command(self, name: str, rest: Sequence[Token], base: Path) -> Decision:
+        """`mkdir`, `touch`, `cp` y `mv`: libres cuando todo lo que escriben está en un taller."""
+        flags = [token.text for token in rest if token.text.startswith("-")]
+        paths = [token for token in rest if not token.text.startswith("-")]
+        if any(token.dynamic or token.glob for token in paths) or not paths:
+            return _ask(f"`{name}` con comodines, expansiones o sin rutas")
+        resolved = [self._resolve(token.text, base) for token in paths]
+        if any(_git_internal(path) for path in resolved):
+            # Un `.git` copiado al taller sería otro repo, con su configuración y sus hooks.
+            return _never(f"`{name}` sobre los datos internos de git")
+        plain = all(
+            flag in _FILE_COMMAND_LONG
+            if flag.startswith("--")
+            else set(flag[1:]) <= set(_FILE_COMMAND_FLAGS[name])
+            for flag in flags
+        )
+        if not plain:
+            # Copiar una carpeta entera puede traer un repo dentro; enlazar en vez de
+            # copiar deja el original al alcance; lo demás, mejor que lo vea una persona.
+            return _ask(f"`{name}` con opciones que hacen algo más que {name}")
+        if name == "mv" and any(self._workshop_folder(path) for path in resolved[:-1]):
+            # Con el taller en otro sitio, Kage perdería la pista de qué sube y desde dónde.
+            return _ask("mueve la carpeta de un taller: se cierran con `mcp__taller__cerrar`")
+        # `cp` solo lee sus orígenes; `mv` además los quita de donde estaban.
+        written = paths if name != "cp" else paths[-1:]
+        decision = _free()
+        for token in written:
+            decision = _worst(decision, self.write_decision(self._resolve(token.text, base)))
+        if name == "cp":
+            if len(paths) < 2:
+                return _ask("`cp` sin destino")
+            for token in paths[:-1]:
+                decision = _worst(decision, self._check_read_arg(token, base))
+        return decision
+
+    def _git_options(self, args: Sequence[str], base: Path) -> tuple[Path, int] | Decision:
+        """Opciones globales de `git`: en qué carpeta corre y dónde empieza el subcomando."""
+        where, index = base, 0
         while index < len(args) and args[index].startswith("-"):
             flag = args[index]
             if flag == "-C" and index + 1 < len(args):
-                target = self._resolve(args[index + 1], base)
-                if not _inside(target, self.read_roots):
-                    return _ask(f"{target} está fuera de los directorios de lectura")
+                where = self._resolve(args[index + 1], where)
+                if not _inside(where, self.read_roots):
+                    return _ask(f"{where} está fuera de los directorios de lectura")
                 index += 2
             elif flag in ("--no-pager", "--no-optional-locks", "-P", "--version", "--help"):
                 index += 1
             else:
                 return _ask("git con opciones globales que pueden ejecutar programas")
+        return where, index
+
+    def _workshop_folder(self, path: Path) -> bool:
+        """Si una ruta es una carpeta de primer nivel de la zona de talleres."""
+        return any(_parts(path.parent) == _parts(root) for root in self.write_roots)
+
+    def _workshop_root(self, where: Path) -> bool:
+        """Si una carpeta es la raíz de un taller: de primer nivel y con su `.git` ahí mismo.
+
+        Tiene que ser la raíz y no una subcarpeta. `git` busca el repo subiendo por las
+        carpetas y, antes de subir, mira si la propia carpeta tiene forma de repo (`HEAD`,
+        `objects`, `refs`). Dentro de su zona el agente puede crear una carpeta así, con
+        una configuración que ejecute lo que quiera. En la raíz de un taller eso no pasa:
+        `git` encuentra primero su `.git`, que es un archivo que el agente no puede escribir.
+        """
+        marker = where / ".git"
+        return self._workshop_folder(where) and marker.is_file() and not marker.is_symlink()
+
+    def _protected_branch(self, refspec: str) -> bool:
+        """Si un argumento de `git push` sube a una rama a la que no se sube directamente."""
+        return _push_target(refspec) in self.protected_branches
+
+    def _git_in_workshop(
+        self, sub: str, rest: list[str], tokens: Sequence[Token], where: Path
+    ) -> Decision | None:
+        """`git` en la raíz de un taller: lo que solo cambia el taller es libre.
+
+        Devuelve None cuando el subcomando, o alguna de sus opciones, no está entre lo
+        conocido: entonces siguen las reglas de siempre y pide aprobación.
+        """
+        if sub in ("config", "remote"):
+            reads = _git_config_read(rest) if sub == "config" else _git_read(sub, rest)
+            if reads:
+                return None
+            return _never(
+                "cambia la configuración o los remotos del taller",
+                "Un taller sube siempre a `origin`. Si hace falta otra cosa, díselo al usuario.",
+            )
+        allowed = _GIT_WORKSHOP.get(sub)
+        if allowed is None:
+            return None
+        positionals = _positionals(tokens, allowed)
+        if positionals is None:
+            return None
+        names = [token.text for token in positionals]
+        if any(
+            _git_internal(Path(name)) or _git_internal(self._resolve(name, where)) for name in names
+        ):
+            # `git mv archivo sub/.git` dejaría una carpeta que git toma por otro repo,
+            # con la configuración que el agente quiera darle.
+            return _never("git sobre sus propios datos internos (`.git`)")
+        if sub in ("fetch", "pull"):
+            if names[:1] not in ([], ["origin"]):
+                return None  # de un remoto que no es `origin`
+            if not all(_BRANCH_NAME.fullmatch(name) for name in names[1:]):
+                return None  # con `:`, `+` o comodines reescribiría ramas locales
+        if sub == "stash" and names[:1] and names[0] not in _STASH_ACTIONS:
+            return None
+        if sub == "switch" and len(names) > 1:
+            return None
+        if any(
+            name == "HEAD" or name.startswith(("origin/", "refs/", "remotes/", "heads/", "tags/"))
+            for name in _new_branches(sub, tokens, names)
+        ):
+            # Una rama local llamada `origin/main` taparía a la del remoto en todo lo que
+            # venga después, también en lo que se enseña al aprobar una subida.
+            return None
+        if sub == "checkout" and (
+            len(names) > 1
+            or any(
+                re.search(r"[*?\[]", name) or name.startswith(":") or os.path.lexists(where / name)
+                for name in names
+            )
+        ):
+            # Con una ruta, `git checkout` no cambia de rama: pisa los archivos con lo que
+            # había en el último commit.
+            return _never(
+                "descarta cambios locales",
+                "Para cambiar de rama usa `git switch <rama>`.",
+            )
+        # Lo que nombre tiene que poder leerse: un archivo de fuera no entra por aquí.
+        return self._classify_reader(positionals, where)
+
+    def _classify_push(self, tokens: Sequence[Token], where: Path, shell: _Shell) -> Decision:
+        """`git push`: se aprueba viéndolo, y solo si se lee a dónde sube y qué sube."""
+        simple_form = (
+            "Usa la forma simple: `git push [-u] origin <rama>` o `git push origin HEAD:<rama>`."
+        )
+        if not shell.direct:
+            # Lo que se enseña al aprobar sale del comando que se ve; detrás de `timeout`,
+            # `env` o `bash -c` no hay garantía de que sea ese.
+            return _never(
+                "git push detrás de otro comando",
+                "Sube con el `git push` solo en su comando, sin nada delante.",
+            )
+        parsed = _positionals(tokens, _PUSH_OPTIONS)
+        if parsed is None:
+            # `--force`, `--delete`, `--mirror`, `--all`, `--tags`, `--receive-pack`,
+            # `-o <valor>`… y sus abreviaturas: fuerzan, borran o esconden qué sube.
+            return _never(
+                "git push con una opción que fuerza, borra o esconde a dónde sube", simple_form
+            )
+        if any(token.dynamic or token.glob for token in parsed):
+            return _never("git push con partes que rellena el shell", simple_form)
+        names = [token.text for token in parsed]
+        if any(name.startswith((":", "+")) for name in names):
+            return _never("git push que borra o fuerza una rama")
+        if names and not _REMOTE_NAME.fullmatch(names[0]):
+            return _never("git push hacia una dirección que no es un remoto del repo", simple_form)
+        refspecs = names[1:]
+        targets = [refspec.rsplit(":", 1)[-1] for refspec in refspecs]
+        if "tag" in refspecs or any(
+            target.startswith(("tags/", "refs/")) and not target.startswith("refs/heads/")
+            for target in targets
+        ):
+            return _never(
+                "git push de algo que no es una rama",
+                "Publicar una etiqueta puede lanzar un despliegue: eso lo hace el usuario.",
+            )
+        if not all(_REFSPEC.fullmatch(refspec) for refspec in refspecs):
+            # Con un comodín (`refs/heads/*`) subiría a ramas que el comando no nombra.
+            return _never("git push con un destino que no es una rama con nombre", simple_form)
+        if any(self._protected_branch(refspec) for refspec in refspecs):
+            return _never(
+                "git push directo a una rama protegida",
+                "Sube a la rama del taller y abre un PR hacia esa rama.",
+            )
+        if not refspecs or any(_push_target(a) in ("HEAD", "@", "") for a in refspecs):
+            # Sin destino a la vista, a dónde sube depende de la rama en la que esté el
+            # repo: quien aprueba no puede saberlo leyendo el comando.
+            return _never(
+                "git push sin decir a qué rama sube",
+                "Indica el remoto y la rama: `git push origin <rama>` o "
+                "`git push origin HEAD:<rama>`.",
+            )
+        shell.pushes.append((where, [_push_source(refspec) for refspec in refspecs]))
+        return _ask("publica commits", understood=True)
+
+    def _classify_git_read(
+        self, sub: str, rest: list[str], tokens: Sequence[Token], where: Path
+    ) -> Decision:
+        """Una lectura de `git`: libre si ninguna opción la convierte en otra cosa."""
+        risky = "git con una opción que escribe, lanza un programa o lee fuera del repo"
+        for arg in rest:
+            if arg.startswith("--"):
+                if _abbreviates(arg, *_GIT_READ_RISKY):
+                    return _ask(risky)
+            elif arg.startswith("-") and sub in _GIT_READ_SHORT:
+                # `-O<programa>` en `grep` y `-u <programa>` en `ls-remote` ejecutan algo.
+                danger, valued = _GIT_READ_SHORT[sub]
+                for letter in arg[1:]:
+                    if letter in danger:
+                        return _ask(risky)
+                    if letter in valued:
+                        break  # lo que sigue es su valor
+            elif ":" in arg and is_secret_filename(os.path.basename(arg.split(":", 1)[1])):
+                return _never(f"{arg} es un archivo de secretos")
+        if sub == "ls-remote":
+            names = _positionals(tokens, _LS_REMOTE_OPTIONS)
+            if names is None:
+                return _ask(risky)
+            if names and not _REMOTE_NAME.fullmatch(names[0].text):
+                # Con una dirección cualquiera, lo que parece una consulta es una salida a
+                # internet hacia donde diga el comando.
+                return _never(
+                    "git ls-remote hacia una dirección que no es un remoto del repo",
+                    "Consulta un remoto por su nombre: `git ls-remote origin`.",
+                )
+        # `git diff` compara dos archivos cualesquiera si se le dan rutas de fuera del repo.
+        return self._classify_reader(tokens, where)
+
+    def _classify_git(self, tokens: Sequence[Token], shell: _Shell) -> Decision:
+        args = [token.text for token in tokens]
+        options = self._git_options(args, shell.cwd)
+        if isinstance(options, Decision):
+            return options
+        where, index = options
         if index >= len(args):
             return _free()
         sub, rest = args[index], args[index + 1 :]
+        tail = list(tokens[index + 1 :])
         positional = [a for a in rest if not a.startswith("-")]
         short_flags = "".join(a[1:] for a in rest if a.startswith("-") and not a.startswith("--"))
 
         if sub == "push":
-            if any(a in ("--force", "--mirror", "--delete", "--prune") for a in rest) or any(
-                c in short_flags for c in "fd"
-            ):
-                return _never("git push forzado o que borra ramas")
-            if any(a.startswith((":", "+")) for a in positional):
-                return _never("git push que borra o fuerza una rama")
-            if any(re.search(r"(^|[:/])(main|master)$", a) for a in positional[1:]):
-                return _never("git push directo a la rama principal")
-            return _ask("publica commits", understood=True)
+            return self._classify_push(tail, where, shell)
         if sub == "branch" and (
-            any(a in ("--delete",) for a in rest) or any(c in short_flags for c in "dD")
+            any(_abbreviates(a, "--delete") for a in rest) or any(c in short_flags for c in "dD")
         ):
             return _never("borra una rama")
-        if sub == "tag" and ("--delete" in rest or "d" in short_flags):
+        if sub == "tag" and (any(_abbreviates(a, "--delete") for a in rest) or "d" in short_flags):
             return _never("borra un tag")
         if sub == "clean":
             return _never("borra archivos sin seguimiento")
-        if sub == "reset" and "--hard" in rest:
+        if sub == "reset" and any(_abbreviates(a, "--hard") for a in rest):
             return _never("descarta cambios locales")
-        if sub == "stash" and rest[:1] in (["drop"], ["clear"]):
+        if sub == "stash" and any(a in ("drop", "clear") for a in positional[:1]):
             return _never("borra cambios guardados")
         if sub in ("filter-branch", "filter-repo"):
             return _never("reescribe la historia")
@@ -923,36 +1638,297 @@ class Policy:
         if sub == "restore" and not ("--staged" in rest and "--worktree" not in rest):
             return _never("descarta cambios locales")
         if sub == "checkout" and (
-            "--" in rest or "." in rest or "--force" in rest or "f" in short_flags
+            "--" in rest
+            or "." in rest
+            or "f" in short_flags
+            or any(_abbreviates(a, "--force") for a in rest)
         ):
             return _never("descarta cambios locales")
 
-        if sub in _GIT_READ:
-            if any(a.split("=", 1)[0] in ("--output", "--no-index", "-O", "--open-files-in-pager")
-                   for a in rest):  # fmt: skip
-                return _ask("git con una opción que escribe, abre un programa o lee fuera del repo")
-            return _free()
-        if sub == "branch":
-            flags = [a.split("=", 1)[0] for a in rest if a.startswith("-")]
-            only_list_flags = all(flag in _GIT_BRANCH_LIST for flag in flags)
-            # Con --list, --contains, --merged… lo que sigue es un filtro, no una rama nueva.
-            filters = any(flag in _GIT_BRANCH_FILTERS for flag in flags)
-            if only_list_flags and (not positional or filters):
-                return _free()
-            return _ask("crea o cambia una rama", understood=True)
-        if sub == "tag" and (
-            not rest or rest[0] in ("-l", "--list") or rest[0].startswith("--sort")
-        ):
-            return _free()
-        if sub == "remote" and (not rest or rest[0] in ("-v", "--verbose", "show", "get-url")):
-            return _free()
-        if sub in ("stash", "worktree") and rest[:1] == ["list"]:
-            return _free()
-        if sub == "stash" and rest[:1] == ["show"]:
-            return _free()
+        if _inside(where, self.write_roots):
+            if not self._workshop_root(where):
+                # En su zona el agente puede fabricar una carpeta con forma de repo y con
+                # una configuración que ejecute programas: ahí no corre ni un `git status`.
+                return _never(
+                    f"git en {where}, que no es la raíz de un taller",
+                    "Usa `git -C <carpeta del taller> …`, con la carpeta que te dio "
+                    "`mcp__taller__abrir`.",
+                )
+            local = self._git_in_workshop(sub, rest, tail, where)
+            if local is not None and local.level is Level.FREE and not self.free_writes:
+                return _ask(f"git {sub} cambia el taller, y este trabajo corre sin nadie delante")
+            if local is not None:
+                return local
+
+        if _git_read(sub, rest):
+            return self._classify_git_read(sub, rest, tail, where)
         # El mensaje de un commit o el nombre de una rama son datos, no comandos.
         plain = sub in ("add", "commit", "tag", "switch", "checkout", "merge", "fetch", "pull")
         return _ask(f"git {sub} cambia el repositorio", understood=plain)
+
+
+def _takes_any_names(name: str) -> bool:
+    """Si a un comando le da igual cómo se llamen sus archivos: ninguna opción suya hace daño."""
+    return _READERS.get(name) is _PLAIN or name in _WRAPPERS or name in _SHELLS or name == "env"
+
+
+def _new_branches(sub: str, tokens: Sequence[Token], names: Sequence[str]) -> list[str]:
+    """Los nombres de las ramas que crea o renombra un comando de git."""
+    if sub == "branch":
+        moving = any(t.text in ("-m", "--move") for t in tokens)
+        return list(names[-1:] if moving else names[:1])
+    created: list[str] = []
+    flag = {"switch": r"-[A-Za-z]*c|--create", "checkout": r"-[A-Za-z]*b"}.get(sub)
+    for index, token in enumerate(tokens):
+        if flag and re.fullmatch(flag, token.text) and index + 1 < len(tokens):
+            created.append(tokens[index + 1].text)
+        elif sub == "switch" and token.text.startswith("--create="):
+            created.append(token.text.split("=", 1)[1])
+    return created
+
+
+def _only_cd(simple: SimpleCommand) -> bool:
+    """Si un comando simple es un `cd` y nada más."""
+    return (
+        bool(simple.words)
+        and simple.words[0].text == "cd"
+        and not simple.writes
+        and not simple.reads
+    )
+
+
+def _path_operands(name: str, rest: Sequence[Token]) -> list[Token]:
+    """Los argumentos que un lector recursivo recorrería como rutas.
+
+    En `grep` y `rg` el primero es el patrón, salvo que venga con `-e` o `-f`.
+    """
+    family = name in ("grep", "egrep", "fgrep", "rg")
+    operands: list[Token] = []
+    explicit = skip = False
+    for token in rest:
+        text = token.text
+        if skip:
+            skip = False
+        elif text.startswith("-") and len(text) > 1:
+            if family and re.fullmatch(r"-[A-Za-z]*[ef]|--regexp|--file", text):
+                explicit = skip = True  # el patrón es el argumento siguiente
+            elif family and re.match(r"-[A-Za-z]*[ef].|--(regexp|file)=", text):
+                explicit = True
+        else:
+            operands.append(token)
+    return operands if explicit or not family else operands[1:]
+
+
+def _reader_scan(reader: _Reader, args: Sequence[str]) -> tuple[bool, list[str]]:
+    """Si alguna opción saca a un lector de la lectura, y sus argumentos que no son opciones."""
+    operands: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg == "--":
+            operands += args[index:]
+            break
+        if arg.startswith("--"):
+            if _abbreviates(arg, *reader.long):
+                return True, []
+        elif arg.startswith("-") and len(arg) > 1:
+            for position, letter in enumerate(arg[1:], start=1):
+                if letter in reader.short:
+                    return True, []
+                if letter in reader.optional:
+                    break  # lo que sigue en esta palabra es su valor
+                if letter in reader.valued:
+                    if position == len(arg) - 1:
+                        index += 1  # su valor es el argumento siguiente
+                    break
+        else:
+            operands.append(arg)
+    return False, operands
+
+
+def _wrapper_command(name: str, args: Sequence[str]) -> int | None:
+    """Dónde empieza el comando que lanza un envoltorio, o None si no se sabe.
+
+    Las opciones se reconocen una a una. Saltarse una desconocida «porque será un
+    indicador» movería el comienzo: en `/usr/bin/time -o salida git push …` el comando
+    es `git`, no `salida`.
+    """
+    index = 0
+    if name == "timeout":
+        while index < len(args) and args[index].startswith("-"):
+            arg = args[index]
+            if arg in ("--foreground", "--preserve-status", "-v", "--verbose"):
+                index += 1
+            elif arg in ("-s", "-k", "--signal", "--kill-after") and index + 1 < len(args):
+                index += 2
+            elif re.fullmatch(r"--(signal|kill-after)=[\w.]+|-[sk][\w.]+", arg):
+                index += 1
+            else:
+                return None
+        if index >= len(args) or not re.fullmatch(r"\d+(\.\d+)?[smhd]?", args[index]):
+            return None
+        return index + 1
+    if name == "nice":
+        while index < len(args) and args[index].startswith("-"):
+            arg = args[index]
+            if arg == "-n" and index + 1 < len(args) and re.fullmatch(r"-?\d+", args[index + 1]):
+                index += 2
+            elif re.fullmatch(r"-n-?\d+|--adjustment=-?\d+|-\d+", arg):
+                index += 1
+            else:
+                return None
+        return index
+    if name == "stdbuf":
+        while index < len(args) and args[index].startswith("-"):
+            arg = args[index]
+            if arg in ("-i", "-o", "-e") and index + 1 < len(args):
+                index += 2
+            elif re.fullmatch(r"-[ioe]\w+|--(input|output|error)=\w+", arg):
+                index += 1
+            else:
+                return None
+        return index
+    if name == "xargs":
+        while index < len(args) and args[index].startswith("-"):
+            arg = args[index]
+            if arg in ("-0", "-r", "-t", "--null", "--no-run-if-empty"):
+                index += 1
+            elif arg in ("-n", "-P", "-L") and index + 1 < len(args):
+                index += 2
+            else:
+                return None
+        return index
+    if name in ("time", "command") and args[:1] == ["-p"]:
+        return 1
+    # `builtin`, `nohup`, y `time` y `command` sin opciones.
+    return None if args[:1] and args[0].startswith("-") else 0
+
+
+def _git_read(sub: str, rest: Sequence[str]) -> bool:
+    """Si una invocación de `git` solo lee, por su subcomando y por su forma."""
+    flags = [a.split("=", 1)[0] for a in rest if a.startswith("-")]
+    positional = [a for a in rest if not a.startswith("-")]
+    if sub in _GIT_READ:
+        return True
+    if sub == "branch":
+        # Con --list, --contains, --merged… lo que sigue es un filtro, no una rama nueva.
+        filters = any(flag in _GIT_BRANCH_FILTERS for flag in flags)
+        return all(flag in _GIT_BRANCH_LIST for flag in flags) and (not positional or filters)
+    if sub == "tag":
+        # Solo lista si no hay nada más que opciones de listar, o si lleva `-l` o un filtro.
+        listing = all(flag in _GIT_TAG_LIST or re.fullmatch(r"-n\d*", flag) for flag in flags)
+        filters = any(flag in _GIT_TAG_FILTERS or flag.startswith("-n") for flag in flags)
+        return listing and (not positional or filters)
+    if sub == "remote":
+        words = [a for a in rest if a not in ("-v", "--verbose")]
+        if not words:
+            return True
+        allowed = {"show": ("-n",), "get-url": ("--push", "--all")}.get(words[0])
+        return allowed is not None and all(a in allowed or not a.startswith("-") for a in words[1:])
+    if sub == "stash":
+        return rest[:1] in (["list"], ["show"])
+    if sub == "worktree":
+        return rest[:1] == ["list"]
+    return False
+
+
+def _git_config_read(rest: Sequence[str]) -> bool:
+    """Si un `git config` solo consulta: una orden de leer, y nada que escriba."""
+    words = [a for a in rest if a not in _GIT_CONFIG_SCOPES]
+    if not words or words[0] not in _GIT_CONFIG_READ:
+        return False
+    others = words[1:]
+    return not any(a.startswith("-") for a in others) and len(others) <= 1
+
+
+def _push_target(refspec: str) -> str:
+    """La rama del remoto a la que sube un argumento de `git push`."""
+    target = refspec.rsplit(":", 1)[-1].lstrip("+")
+    # git entiende `heads/main` y `refs/heads/main` como la rama `main`.
+    for prefix in ("refs/heads/", "heads/", "refs/"):
+        target = target.removeprefix(prefix)
+    return target
+
+
+def _push_source(refspec: str) -> str:
+    """Lo que sube un argumento de `git push`: la rama local, o `HEAD`."""
+    return refspec.split(":", 1)[0].lstrip("+") or "HEAD"
+
+
+# Opciones de `gh` que valen en cualquier subcomando y llevan un valor aparte.
+_GH_VALUE_OPTIONS = frozenset({"-R", "--repo", "--hostname"})
+
+
+def _gh_action(args: list[str]) -> str:
+    """El segundo nivel de un comando de `gh` (`view` en `gh pr view`).
+
+    `gh pr -R dueño/repo merge 7` es un `merge`: el valor de una opción no es el subcomando.
+    """
+    index = 1
+    while index < len(args):
+        arg = args[index]
+        if arg in _GH_VALUE_OPTIONS:
+            index += 2
+        elif arg.startswith("-"):
+            index += 1
+        else:
+            return arg
+    return ""
+
+
+def _gh_foreign_host(args: list[str], endpoint: str = "") -> str:
+    """El servidor al que iría un comando de `gh`, si no es GitHub."""
+    hosts: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        name, attached, value = arg.partition("=")
+        if arg.startswith("-R") and len(arg) > 2:
+            name, attached, value = "-R", "=", arg[2:]
+        if name in _GH_VALUE_OPTIONS:
+            if not attached:
+                index += 1
+                value = args[index] if index < len(args) else ""
+            hosts.append(value if name == "--hostname" else _repo_host(value))
+        index += 1
+    # Lo que va justo tras el subcomando elige el PR, el issue o el repo, y puede ser una
+    # dirección entera: `gh pr view https://otro.servidor/o/r/pull/1`.
+    selector = args[2] if len(args) > 2 and not args[1].startswith("-") else ""
+    if selector.startswith("-") or args[:1] in (["api"], ["search"]):
+        selector = ""
+    for candidate in (endpoint, selector):
+        if "://" in candidate:
+            hosts.append(urlsplit(candidate).hostname or candidate)
+    if args[:1] == ["repo"]:
+        hosts.append(_repo_host(selector))
+    return next((host for host in hosts if host and host.casefold() not in _GITHUB_HOSTS), "")
+
+
+def _repo_host(repo: str) -> str:
+    """El servidor de un repo escrito como `servidor/dueño/repo` o como dirección."""
+    if "://" in repo:
+        return urlsplit(repo).hostname or repo
+    parts = repo.split("/")
+    return parts[0] if len(parts) >= 3 else ""
+
+
+def _gh_read(args: list[str]) -> Decision:
+    """Una lectura de `gh`: libre si no abre el navegador ni asoma el entorno."""
+    if "--web" in args or "-w" in args:
+        return _ask("abre el navegador")
+    for index, arg in enumerate(args):
+        if arg in ("-q", "--jq"):
+            query = args[index + 1] if index + 1 < len(args) else ""
+        elif arg.startswith("--jq="):
+            query = arg[5:]
+        elif arg.startswith("-q"):
+            query = arg[2:]
+        else:
+            continue
+        if _JQ_ENV.search(query):
+            return _ask("lee las variables de entorno")
+    return _free()
 
 
 def _classify_gh(args: list[str]) -> Decision:
@@ -960,21 +1936,34 @@ def _classify_gh(args: list[str]) -> Decision:
     if not positional:
         return _free() if all(a in ("--version", "--help", "-h") for a in args) else _ask("gh")
     group = positional[0]
-    action = positional[1] if len(positional) > 1 else ""
     if args[0] != group:
         return _ask("gh con opciones antes del subcomando")
+    action = _gh_action(args)
     if group == "pr" and action == "merge":
         return _never("fusionar un PR")
     if action == "delete":
         return _never(f"gh {group} delete borra datos en GitHub")
-    if group == "auth" and action == "token":
+    if group == "auth" and (
+        action == "token"
+        or any(_abbreviates(a, "--show-token") for a in args)
+        or any(a.startswith("-") and not a.startswith("--") and "t" in a for a in args)
+    ):
+        return _never("expone la credencial de GitHub")
+    if group == "config" and any("token" in a.casefold() for a in args[1:]):
         return _never("expone la credencial de GitHub")
     if group == "pr" and action == "close" and ("--delete-branch" in args or "-d" in args):
         return _never("borra la rama del PR")
+    foreign = _gh_foreign_host(args)
+    if foreign and group != "auth":
+        # Con otro servidor, lo que parece una lectura de GitHub sale hacia donde se diga.
+        return _never(
+            f"gh contra {foreign}, que no es GitHub",
+            "Si el perfil usa GitHub Enterprise, define `GH_HOST` en su `.env`.",
+        )
     if group == "api":
         return _classify_gh_api(args[1:])
     if group in _GH_READ_GROUPS or (group, action) in _GH_READ | _GH_READ_MORE:
-        return _free()
+        return _gh_read(args)
     if group in _GH_NEVER_GROUPS:
         return _never(f"gh {group} {action}".strip() + f" {_GH_NEVER_GROUPS[group]}")
     if (group, action) in _GH_NEVER_ACTIONS:
@@ -1008,10 +1997,16 @@ def _classify_gh_api(args: list[str]) -> Decision:
     verb = (method or ("POST" if has_body else "GET")).upper()
     if verb == "DELETE":
         return _never("gh api con DELETE borra datos en GitHub")
-    if verb == "GET":
-        return _free()
-    # Lo que `gh pr merge` tiene prohibido no se consigue llamando a la API a mano.
     endpoint = _gh_api_endpoint(args)
+    foreign = _gh_foreign_host(args, endpoint)
+    if foreign:
+        return _never(
+            f"gh api hacia {foreign}, que no es GitHub",
+            "Si el perfil usa GitHub Enterprise, define `GH_HOST` en su `.env`.",
+        )
+    if verb == "GET":
+        return _gh_read(args)
+    # Lo que `gh pr merge` tiene prohibido no se consigue llamando a la API a mano.
     if _GH_API_NEVER.search("/" + endpoint.split("?", 1)[0].strip("/")):
         return _never("gh api hacia una ruta que fusiona, despliega o lanza workflows")
     graphql = endpoint.strip("/") == "graphql"
@@ -1102,6 +2097,8 @@ def build_policy(
     servers: Iterable[str] = (),
     own_servers: Iterable[str] = (),
     trusted_dirs: Iterable[Path] = (),
+    write_roots: Iterable[Path] = (),
+    free_writes: bool = True,
 ) -> Policy:
     """Arma la política de un trabajo: la base del núcleo más lo que declara el perfil."""
     config = profile.config
@@ -1114,9 +2111,15 @@ def build_policy(
     resolved_roots = tuple(
         dict.fromkeys([*(Path(os.path.realpath(root)) for root in roots), *trusted])
     )
+    workdir = Path(os.path.realpath(profile.workdir))
     return Policy(
-        workdir=Path(os.path.realpath(profile.workdir)),
+        workdir=workdir,
         read_roots=resolved_roots,
+        write_roots=tuple(Path(os.path.realpath(root)) for root in write_roots),
+        free_writes=free_writes,
+        protected_branches=tuple(
+            dict.fromkeys([*PROTECTED_BRANCHES, *config.github.protected_branches])
+        ),
         protected_dirs=tuple(
             Path(os.path.realpath(path))
             for path in (*profile.sibling_dirs, profile.state_dir / SECRETS_DIR)
@@ -1145,6 +2148,9 @@ class ApprovalRequest:
     action: str
     tool_input: Mapping[str, Any]
     reason: str
+    # Contexto que calcula la aplicación (no el agente) para decidir mejor: qué commits
+    # y qué archivos salen en un `git push`.
+    details: str = ""
 
 
 @dataclass(frozen=True)
@@ -1156,6 +2162,8 @@ class ApprovalResponse:
 
 Approver = Callable[[ApprovalRequest], Awaitable[ApprovalResponse]]
 Recorder = Callable[[str, dict[str, Any]], None]
+# Dada una acción, devuelve el contexto que conviene mostrar al aprobarla (o nada).
+Explainer = Callable[[str, Mapping[str, Any]], str]
 
 READ_ONLY_MESSAGE = (
     "Kage está en modo solo lectura: esta acción necesita aprobación y en este trabajo no hay "
@@ -1216,6 +2224,7 @@ def approval_reason(request: ApprovalRequest) -> str:
 
 
 _UNSEEN_NOTE = "(lo invisible o de control aparece como \\uXXXX)"
+DETAILS_LIMIT = 3_000
 
 
 def approval_text(request: ApprovalRequest) -> str:
@@ -1227,7 +2236,14 @@ def approval_text(request: ApprovalRequest) -> str:
     """
     raw = _approval_raw(request)
     shown = visible(raw)
-    return shown if shown == raw else f"{shown}\n{_UNSEEN_NOTE}"
+    text = shown if shown == raw else f"{shown}\n{_UNSEEN_NOTE}"
+    if request.details:
+        # La acción va siempre entera; el contexto se recorta si hace falta.
+        details = visible(request.details)
+        if len(details) > DETAILS_LIMIT:
+            details = details[:DETAILS_LIMIT] + "\n… (recortado)"
+        text += f"\n\n── Lo que sale ──\n{details}"
+    return text
 
 
 def _approval_raw(request: ApprovalRequest) -> str:
@@ -1280,10 +2296,17 @@ class PermissionGate:
     se guardan.
     """
 
-    def __init__(self, policy: Policy, approver: Approver, record: Recorder | None = None) -> None:
+    def __init__(
+        self,
+        policy: Policy,
+        approver: Approver,
+        record: Recorder | None = None,
+        explain: Explainer | None = None,
+    ) -> None:
         self._policy = policy
         self._approver = approver
         self._record = record or (lambda event, data: None)
+        self._explain = explain
 
     @property
     def policy(self) -> Policy:
@@ -1317,7 +2340,13 @@ class PermissionGate:
         if decision.level is Level.FREE:
             return Verdict(True, Level.FREE)
 
-        request = ApprovalRequest(tool_name, action, dict(tool_input), decision.reason)
+        details = ""
+        if self._explain is not None:
+            try:
+                details = await asyncio.to_thread(self._explain, tool_name, tool_input)
+            except Exception:  # noqa: BLE001 - sin contexto se aprueba igual, viendo la acción
+                details = ""
+        request = ApprovalRequest(tool_name, action, dict(tool_input), decision.reason, details)
         self._record(
             "approval_requested", {"tool": tool_name, "action": action, "reason": decision.reason}
         )

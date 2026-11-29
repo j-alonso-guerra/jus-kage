@@ -16,6 +16,7 @@ import datetime as dt
 import json
 import os
 import re
+import shlex
 import time
 import warnings
 from collections import deque
@@ -78,6 +79,17 @@ from core.permissions import (
 from core.profile import LoadedProfile
 from core.prompt import build_system_prompt, build_user_message, owner_name
 from core.sessions import Session, SessionStore
+from core.workspace import (
+    GIT_SAFE_PARAMETERS,
+    TOOL_CLOSE,
+    TOOL_LIST,
+    TOOL_OPEN,
+    WORKSHOP_SERVER,
+    WORKSHOPS_DIR,
+    Workshop,
+    WorkspaceError,
+    Workspaces,
+)
 
 # Variables del `.env` de un perfil que el motor necesita ver (credenciales del modelo,
 # proxy, token de `gh`). Las demás solo sirven para resolver `${VAR}` de los MCP.
@@ -96,6 +108,16 @@ _ENGINE_ENV = {
     # Espera máxima a los servidores MCP antes del primer turno. Los que tarden más
     # siguen conectando en segundo plano; uno caído no frena todo el trabajo 30 s.
     "CLAUDE_CODE_MCP_STARTUP_WAIT_MS": "10000",
+    # Para el `git` que lance el agente: una carpeta con forma de repo pero sin `.git`
+    # no cuenta como repo. Así no puede fabricar una con una configuración que ejecute
+    # programas. La política ya lo impide por su lado; esto es la segunda barrera.
+    "GIT_CONFIG_PARAMETERS": GIT_SAFE_PARAMETERS,
+    # Sin nadie delante, git no abre un editor ni se queda esperando una clave.
+    "GIT_EDITOR": "true",
+    "GIT_TERMINAL_PROMPT": "0",
+    # Cada comando empieza en la carpeta de trabajo: un `cd` no pasa al comando siguiente.
+    # La política resuelve las rutas relativas desde ahí.
+    "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR": "1",
 }
 _ENGINE_SETTINGS = {
     "includeGitInstructions": False,
@@ -160,8 +182,13 @@ def plan_job(
         profile,
         personal_memory=request.layout.personal_memory_dir,
         servers=selection.names,
-        own_servers=(MEMORY_SERVER,),
+        # Un trabajo que corre solo (un disparador, un cron) lee lo que otros escribieron
+        # y no tiene a nadie mirando: no abre talleres ni escribe en ellos.
+        own_servers=(MEMORY_SERVER, WORKSHOP_SERVER) if request.can_approve else (MEMORY_SERVER,),
         trusted_dirs=(_engine_project_dir(profile),),
+        # Solo se escribe sin preguntar donde viven los talleres.
+        write_roots=(profile.workdir / WORKSHOPS_DIR,),
+        free_writes=request.can_approve,
     )
     connected = {name: config.mcp_servers[name].description for name in selection.names}
     return Plan(
@@ -363,6 +390,115 @@ def _memory_server(memory: MemoryStore, record: Callable[[str, dict[str, Any]], 
     return server
 
 
+def _describe_workshop(workspaces: Workspaces, workshop: Workshop) -> str:
+    lines = [
+        f"Taller `{workshop.name}`.",
+        f"- Carpeta: {workshop.path}",
+        f"- Rama: {workshop.branch} (parte de {workshop.base_ref})",
+        f"- Estado: {workspaces.summary(workshop)}",
+        f"- Para subir lo que hagas (pide aprobación): {workshop.push_command}",
+        "Escribe solo dentro de esa carpeta, y usa `git -C <carpeta> …` para los commits.",
+    ]
+    if not workspaces.has_identity(workshop):
+        lines.append(
+            "Aviso: git no sabe con qué nombre firmar los commits. Hay que definir "
+            "`github.commit_name` y `github.commit_email` en el perfil; díselo al usuario "
+            "antes de intentar un commit."
+        )
+    return "\n".join(lines)
+
+
+def _workshop_tools(
+    workspaces: Workspaces, record: Callable[[str, dict[str, Any]], None]
+) -> list[Any]:
+    """Herramientas para abrir y cerrar talleres: las copias donde el agente cambia código."""
+    repos = ", ".join(sorted(workspaces.repos())) or "ninguno"
+
+    @tool(
+        TOOL_OPEN,
+        "Abre un taller: una copia de trabajo aparte de un repo del perfil, con su propia "
+        "rama, donde puedes editar archivos y hacer commits sin tocar la carpeta del usuario. "
+        "Para un encargo nuevo indica `nombre`; para cambiar un PR que ya existe indica además "
+        "`pr`, y lo que hagas se sube a la rama de ese PR. Si el taller ya estaba abierto, lo "
+        f"devuelve tal como quedó. Repos disponibles: {repos}.",
+        {
+            "type": "object",
+            "properties": {
+                "repo": {"type": "string", "description": "Nombre del repo en el perfil."},
+                "nombre": {
+                    "type": "string",
+                    "description": "Nombre corto del encargo, en minúsculas y con guiones.",
+                },
+                "base": {
+                    "type": "string",
+                    "description": "Rama de la que parte. Por defecto, la principal del repo.",
+                },
+                "pr": {"type": "integer", "description": "Número del PR sobre el que se trabaja."},
+            },
+            "required": ["repo", "nombre"],
+        },
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
+        ),
+    )
+    async def open_workshop(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            workshop = await asyncio.to_thread(
+                workspaces.open, args["repo"], args["nombre"], base=args.get("base"),
+                pr=args.get("pr"),
+            )  # fmt: skip
+            text = await asyncio.to_thread(_describe_workshop, workspaces, workshop)
+        except WorkspaceError as error:
+            return _text_result(str(error), is_error=True)
+        record("workshop_opened", {"workshop": workshop.name, "branch": workshop.branch})
+        return _text_result(text)
+
+    @tool(
+        TOOL_LIST,
+        "Lista los talleres abiertos, con su rama y lo que tienen sin subir.",
+        {"type": "object", "properties": {}},
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    )
+    async def list_workshops(args: dict[str, Any]) -> dict[str, Any]:
+        def render() -> str:
+            return "\n\n".join(
+                _describe_workshop(workspaces, workshop) for workshop in workspaces.list()
+            )
+
+        return _text_result(await asyncio.to_thread(render) or "No hay talleres abiertos.")
+
+    @tool(
+        TOOL_CLOSE,
+        "Quita un taller que ya no hace falta. Solo si no tiene cambios sin confirmar; su "
+        "rama y sus commits se conservan.",
+        {
+            "type": "object",
+            "properties": {"nombre": {"type": "string", "description": "Nombre del taller."}},
+            "required": ["nombre"],
+        },
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False
+        ),
+    )
+    async def close_workshop(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            workshop = await asyncio.to_thread(workspaces.close, args["nombre"])
+        except WorkspaceError as error:
+            return _text_result(str(error), is_error=True)
+        record("workshop_closed", {"workshop": workshop.name})
+        return _text_result(f"Taller `{workshop.name}` cerrado. La rama {workshop.branch} queda.")
+
+    return [open_workshop, list_workshops, close_workshop]
+
+
+def _workshop_server(workspaces: Workspaces, record: Callable[[str, dict[str, Any]], None]) -> Any:
+    server = create_sdk_mcp_server(
+        name=WORKSHOP_SERVER, version="1.0.0", tools=_workshop_tools(workspaces, record)
+    )
+    server["alwaysLoad"] = True  # tres herramientas: siempre a la vista
+    return server
+
+
 def build_options(
     profile: LoadedProfile,
     plan: Plan,
@@ -370,6 +506,7 @@ def build_options(
     gate: PermissionGate,
     memory_server: Any,
     mcp_servers: Mapping[str, Any],
+    workshop_server: Any = None,
     extra_args: Mapping[str, str | None] | None = None,
     stderr: Callable[[str], None] | None = None,
 ) -> ClaudeAgentOptions:
@@ -385,7 +522,8 @@ def build_options(
     ) -> PermissionResultAllow | PermissionResultDeny:
         verdict = await gate.resolve(tool_name, tool_input)
         if verdict.allowed:
-            return PermissionResultAllow(updated_input=tool_input)
+            pinned = _pinned(tool_name, tool_input, policy.workdir)
+            return PermissionResultAllow(updated_input=pinned)
         return PermissionResultDeny(message=verdict.message)
 
     async def guard(input_data: Any, tool_use_id: str | None, context: Any) -> dict[str, Any]:
@@ -402,6 +540,8 @@ def build_options(
         }
 
     servers: dict[str, Any] = {**mcp_servers, MEMORY_SERVER: memory_server}
+    if workshop_server is not None:
+        servers[WORKSHOP_SERVER] = workshop_server
 
     prompt_bytes = len(plan.system_prompt.encode("utf-8"))
     system_prompt: Any = plan.system_prompt
@@ -440,6 +580,20 @@ def build_options(
         max_buffer_size=8 * 1024 * 1024,
         stderr=stderr,
     )
+
+
+def _pinned(tool_name: str, tool_input: dict[str, Any], workdir: Path) -> dict[str, Any]:
+    """El mismo comando, empezando sin falta en la carpeta de trabajo.
+
+    La política lee las rutas relativas desde esa carpeta. Si el motor viniera de un `cd`
+    anterior, lo aprobado y lo ejecutado serían cosas distintas: `echo x > notas.txt`
+    escribiría en otro sitio. Con esto, lo que se decide es lo que corre.
+    """
+    command = tool_input.get("command")
+    if tool_name != "Bash" or not isinstance(command, str):
+        return tool_input
+    start = f"builtin cd -- {shlex.quote(str(workdir))} || exit 97"
+    return {**tool_input, "command": f"{start}\n{command}"}
 
 
 def _preview(content: Any, limit: int = 300) -> str:
@@ -483,10 +637,26 @@ class Job:
         self.journal: JobJournal = Journal(profile.state_dir, profile.name).for_job(
             self.plan.job_id
         )
-        self.gate = PermissionGate(self.plan.policy, request.approver, self.journal)
+        self.workspaces = Workspaces(profile)
+        self.gate = PermissionGate(
+            self.plan.policy, request.approver, self.journal, explain=self._explain
+        )
         self.result: JobResult | None = None
         self._client: ClaudeSDKClient | None = None
         self._interrupted = False
+
+    def _explain(self, tool_name: str, tool_input: Mapping[str, Any]) -> str:
+        """Lo que conviene ver al aprobar un `git push` desde un taller: qué sale."""
+        if tool_name != "Bash":
+            return ""
+        info = self.plan.policy.push_info(str(tool_input.get("command") or ""))
+        if info is None:
+            return ""
+        where, sources = info
+        workshop = self.workspaces.find(where)
+        if workshop is None:
+            return ""
+        return "\n\n".join(self.workspaces.outgoing(workshop, source) for source in sources)
 
     async def interrupt(self) -> None:
         """Detiene el trabajo en curso. La sesión queda guardada hasta ese punto.
@@ -593,6 +763,13 @@ class Job:
                     plan,
                     gate=self.gate,
                     memory_server=_memory_server(self.memory, self.journal),
+                    # Sin repos en el perfil no hay sobre qué abrir un taller, y sin nadie
+                    # que apruebe no hay a quién enseñarle lo que saldría de él.
+                    workshop_server=(
+                        _workshop_server(self.workspaces, self.journal)
+                        if self.request.can_approve and self.workspaces.repos()
+                        else None
+                    ),
                     mcp_servers=public,
                     extra_args=extra_args,
                     stderr=stderr_tail.append,

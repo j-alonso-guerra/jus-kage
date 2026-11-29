@@ -21,9 +21,14 @@ github:
   # COMPLETAR: tu usuario u organización personal de GitHub, y el repo por defecto.
   org: null
   default_repo: null
+  # Con qué nombre y correo firma el agente los commits que hace en un taller. Si faltan,
+  # vale la identidad de git de la máquina (y si tampoco hay, no puede hacer commits).
+  # commit_name: Tu Nombre
+  # commit_email: tu-correo@ejemplo.com
 
 repos:
   # Ruta relativa a esta carpeta: funciona igual en cualquier máquina.
+  # COMPLETAR: añade `github: dueño/repo` para poder abrir talleres sobre sus PRs.
   - { name: kage, path: ../.., description: "este agente" }
 
 # COMPLETAR: servidores MCP personales (calendario, notas, tareas…), con el mismo
@@ -31,7 +36,7 @@ repos:
 mcp_servers: {}
 
 permissions:
-  tools: [Read, Grep, Glob, Bash, ToolSearch, WebSearch]
+  tools: [Read, Grep, Glob, Bash, ToolSearch, WebSearch, Edit, Write]
   # Buscar en la web es de nivel libre en este perfil.
   allow: [WebSearch]
 

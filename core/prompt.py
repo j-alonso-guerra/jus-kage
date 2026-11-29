@@ -16,6 +16,7 @@ from core.config import Settings
 from core.notes import MEMORY_SERVER, TOOL_INDEX, TOOL_READ, TOOL_SAVE, TOOL_SEARCH, MemoryStore
 from core.profile import LoadedProfile
 from core.skills import Skill
+from core.workspace import TOOL_OPEN, WORKSHOP_SERVER
 
 # El mensaje de sistema no dice si hay quien apruebe: una misma sesión se usa desde la
 # terminal, desde Slack o desde un disparador sin nadie delante. Lo dice cada orden.
@@ -27,7 +28,8 @@ _WITH_APPROVER = (
 _WITHOUT_APPROVER = (
     "Aprobaciones: no disponibles en este trabajo, porque no hay una persona que pueda "
     "responder. Las acciones de nivel «con aprobación» se rechazan: cuando el trabajo "
-    "necesite una, entrega el texto o el comando exacto para que {owner} lo ejecute."
+    "necesite una, entrega el texto o el comando exacto para que {owner} lo ejecute. Tampoco "
+    "hay talleres: en este trabajo no se cambia código, se deja dicho qué habría que cambiar."
 )
 
 _CORE = """\
@@ -61,7 +63,8 @@ Cada acción tiene un nivel, y lo aplica la aplicación, no tú:
 
 - Libre: leer. Archivos dentro de los directorios del perfil, PRs e issues con `gh` (view, \
 diff, list, checks, search, `gh api` con GET), `git` de solo lectura (log, diff, show, blame, \
-status) y las herramientas de consulta de los servidores MCP.
+status) y las herramientas de consulta de los servidores MCP. También es libre trabajar \
+dentro de un taller: editar sus archivos y hacer commits en él.
 - Con aprobación: todo lo que escribe fuera de tu memoria (comentar o revisar un PR, crear o \
 mover tareas, `git push`, `gh pr create`, escribir en canales, cambiar archivos). Antes de \
 ejecutarse, la aplicación le muestra a {owner} la acción exacta y espera su sí o su no. El \
@@ -81,6 +84,19 @@ Una comilla simple dentro del texto se escribe `'\\''`.
 - Si la rechaza, no pruebes otra forma del mismo comando: di qué querías hacer y sigue con \
 lo que sí puedes.
 
+# Cambiar código
+
+Nunca escribes en las carpetas de {owner}: ni en sus clones ni en sus directorios. Cuando \
+haya que cambiar código, abre un taller con `{open_workshop}`: una copia de trabajo aparte \
+del repo, con su propia rama. Ahí editas con Edit y Write, y haces commits con \
+`git -C <carpeta del taller> …`, desde la carpeta del taller y con las opciones escritas \
+enteras. Subir la rama (`git push`) y abrir o cambiar un PR piden aprobación: {owner} ve \
+entonces qué commits y qué archivos salen. Sube con el comando que te da el taller, que \
+dice a qué rama va, y solo con ese comando, sin nada delante: los commits tienen que estar \
+hechos antes. No subes a ramas protegidas, ni etiquetas, ni fuerzas un push; el cambio \
+llega por un PR. Por eso no rebases ni enmiendes commits que ya subiste: si tu rama se \
+quedó atrás, ponte al día con `git merge`.
+
 # Cómo trabajar
 
 - Comprueba en la fuente antes de afirmar: abre el archivo, mira el diff, consulta la \
@@ -90,7 +106,8 @@ herramienta. Si algo no lo pudiste comprobar, dilo.
 - Usa Read, Grep y Glob para archivos, y Bash para `gh`, `git` y consultas.
 - Tu directorio de trabajo es un espacio vacío del perfil; el código está en los directorios \
 que se listan más abajo. Para un repo en GitHub usa `gh … -R dueño/repo`; para un clon local, \
-`git -C <ruta>`.
+`git -C <ruta>`. Cada comando de Bash empieza en ese directorio: un `cd` vale solo dentro \
+del mismo comando, así que usa rutas completas.
 - Empieza la respuesta por el resultado. No inventes nombres de servicios, repos, personas \
 ni datos.
 
@@ -170,6 +187,7 @@ def build_system_prompt(
     sections = [
         _CORE.format(
             owner=owner,
+            open_workshop=f"mcp__{WORKSHOP_SERVER}__{TOOL_OPEN}",
             read=_tool(TOOL_READ),
             search=_tool(TOOL_SEARCH),
             index=_tool(TOOL_INDEX),

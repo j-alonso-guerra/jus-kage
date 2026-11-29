@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import signal
+import time
 
 import pytest
 from slack_bolt.async_app import AsyncApp
@@ -322,13 +323,13 @@ async def test_one_job_at_a_time_per_thread_and_cancel(bot, slack, engine) -> No
     engine.scripts.append(simple("otro hilo"))
 
     await bot.handle(mention("trabajo largo", ts="10.1"))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     await bot.handle(mention("y además esto", ts="10.2", thread_ts="10.1"))
     assert len(engine.connections) == 1 and "Sigo con el trabajo anterior" in slack.texts()[-1]
 
     # Otro hilo no espera al primero.
     await bot.handle(mention("algo corto", ts="20.1"))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     assert len(engine.connections) == 2 and bot.busy == 1
 
     await bot.handle(mention("cancelar", ts="10.3", thread_ts="10.1"))
@@ -349,10 +350,10 @@ async def test_jobs_wait_for_a_free_slot(layout, settings, slack, engine) -> Non
     gate = asyncio.Event()
     engine.scripts += [[fakes.init(), gate, fakes.says("a"), fakes.done("a")], simple("b")]
     await bot.handle(mention("primero", ts="1.1"))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     await bot.handle(mention("segundo", ts="2.1"))
     await bot.handle(mention("tercero", ts="3.1"))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     assert len(engine.connections) == 1 and "En cola" in slack.texts("post")[1]
     await bot.handle(mention("cancelar", ts="3.2", thread_ts="3.1"))
     gate.set()
@@ -370,7 +371,7 @@ async def test_two_orders_at_once_never_both_claim_the_only_slot(
     engine.scripts += [[fakes.init(), gate, fakes.says("a"), fakes.done("a")], simple("b")]
     await bot.handle(mention("primero", ts="1.1"))
     await bot.handle(mention("segundo", ts="2.1"))  # llega antes de que el primero arranque
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     assert sorted(slack.texts("post")) == ["⏳ En cola…", "⏳ Trabajando…"]
     gate.set()
     await bot.drain()
@@ -504,11 +505,11 @@ async def test_shutdown_stops_intake_and_tells_unfinished_threads(bot, slack, en
     engine.scripts += [[fakes.init(), gate, fakes.done("x")] for gate in gates]
     await bot.handle(mention("uno", ts="1.1"))
     await bot.handle(mention("dos", ts="2.1"))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     assert bot.busy == 2
 
     closing = asyncio.create_task(bot.shutdown(timeout=0.05, grace=1))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     await bot.handle(mention("tres", ts="3.1"))  # llega con Kage cerrándose
     await closing
     assert len(engine.connections) == 2 and bot.busy == 0
@@ -775,6 +776,8 @@ def test_cli_exit_codes_tell_configuration_from_network(layout, monkeypatch, cap
 
 # ----------------------------------------------------------------------- aprobaciones
 
+# Lo que se espera a que el bot avance cuando no hay una señal mejor que mirar.
+PAUSE = 0.05
 COMMENT = "gh pr comment 7 -R acme-inc/api --body 'Falta un test.\n\n```py\nassert x\n```'"
 
 
@@ -786,6 +789,22 @@ def approval_in(slack: FakeSlack) -> tuple[str, str, dict]:
             if block.get("type") == "actions":
                 return block["elements"][0]["value"], f"900.{position + 1:06d}", kwargs
     raise AssertionError("no hay ninguna aprobación publicada")
+
+
+async def pending_approval(slack: FakeSlack, timeout: float = 2.0) -> tuple[str, str, dict]:
+    """Espera a que haya una aprobación publicada y la devuelve.
+
+    Clasificar la acción y preparar lo que se muestra lleva unos milisegundos, y una parte
+    corre en otro hilo: una espera fija falla cuando la máquina va cargada.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return approval_in(slack)
+        except AssertionError:
+            if time.monotonic() > deadline:
+                raise
+            await asyncio.sleep(0.005)
 
 
 def click(
@@ -827,9 +846,8 @@ async def test_a_write_waits_for_the_button_and_shows_the_exact_action(
     ask, script = writing()
     engine.scripts.append(script)
     await bot.handle(direct("comenta en el PR 7 que falta un test"))
-    await asyncio.sleep(0.01)
 
-    approval_id, ts, posted = approval_in(slack)
+    approval_id, ts, posted = await pending_approval(slack)
     assert ask.result is None  # el motor sigue esperando: nada se ejecutó todavía
     assert (posted["channel"], posted["thread_ts"]) == ("D1", "200.1")  # en el mismo hilo
     assert shown_action(posted) == COMMENT  # entera, con sus saltos de línea y sus acentos graves
@@ -859,8 +877,7 @@ async def test_rejecting_tells_the_agent_and_nothing_runs(bot, slack, engine) ->
     ask, script = writing(answer="No lo publiqué.")
     engine.scripts.append(script)
     await bot.handle(direct("comenta el PR 7"))
-    await asyncio.sleep(0.01)
-    approval_id, ts, _ = approval_in(slack)
+    approval_id, ts, _ = await pending_approval(slack)
     await bot.on_action(click(approval_id, ts, action=slack_app.REJECT_ACTION))
     await bot.drain()
     assert ask.result.behavior == "deny" and "rechazó" in ask.result.message
@@ -872,8 +889,7 @@ async def test_in_a_channel_the_action_is_asked_by_direct_message(bot, slack, en
     ask, script = writing()
     engine.scripts.append(script)
     await bot.handle(mention("comenta el PR 7", ts="50.1"))
-    await asyncio.sleep(0.01)
-    approval_id, ts, posted = approval_in(slack)
+    approval_id, ts, posted = await pending_approval(slack)
     assert (
         posted["channel"] == ANA and "thread_ts" not in posted
     )  # mensaje directo a quien lo pidió
@@ -891,10 +907,9 @@ async def test_only_who_gave_the_order_can_answer(bot, slack, engine) -> None:
     ask, script = writing()
     engine.scripts.append(script)
     await bot.handle(direct("comenta el PR 7"))
-    await asyncio.sleep(0.01)
-    approval_id, ts, _ = approval_in(slack)
+    approval_id, ts, _ = await pending_approval(slack)
     await bot.on_action(click(approval_id, ts, user="U0EVA"))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     assert ask.result is None  # sigue esperando a Ana
     kind, notice = slack.calls[-1]
     assert kind == "ephemeral" and notice["user"] == "U0EVA" and f"<@{ANA}>" in notice["text"]
@@ -908,16 +923,15 @@ async def test_a_button_can_only_be_used_once(bot, slack, engine) -> None:
     second = fakes.asks("Bash", {"command": "gh pr review 7 --approve"})
     engine.scripts.append([*script[:2], second, *script[2:]])
     await bot.handle(direct("comenta y aprueba el PR 7"))
-    await asyncio.sleep(0.01)
-    approval_id, ts, posted = approval_in(slack)
+    approval_id, ts, posted = await pending_approval(slack)
     await bot.on_action(click(approval_id, ts))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     assert first.result.behavior == "allow" and second.result is None
 
     # Volver a pulsar el botón de la primera no aprueba la segunda…
     before = len(slack.calls)
     await bot.on_action(click(approval_id, ts, blocks=posted["blocks"]))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     assert second.result is None
     # …ni reescribe el resultado de la primera: su mensaje sigue diciendo que se aprobó.
     assert len(slack.calls) == before
@@ -960,8 +974,7 @@ async def test_cancelling_a_job_closes_its_pending_approval(bot, slack, engine) 
     ask, script = writing(answer="Interrumpido.")
     engine.scripts.append(script)
     await bot.handle(direct("comenta el PR 7"))
-    await asyncio.sleep(0.01)
-    _, ts, _ = approval_in(slack)
+    _, ts, _ = await pending_approval(slack)
     await bot.handle(direct("cancelar", ts="200.2", thread_ts="200.1"))
     await bot.drain()
     assert ask.result.behavior == "deny" and "interrumpió" in ask.result.message
@@ -975,8 +988,7 @@ async def test_an_approval_withdrawn_by_the_engine_loses_its_buttons(bot, slack)
     request = ApprovalRequest("Bash", COMMENT, {"command": COMMENT}, "cambia algo en GitHub")
     progress = slack_app._Progress("⏳ Trabajando…", ts="1.1")
     pending = asyncio.ensure_future(bot._ask(incoming, "slack:D1:200.1", progress, request))
-    await asyncio.sleep(0.01)
-    _, ts, _ = approval_in(slack)
+    _, ts, _ = await pending_approval(slack)
     pending.cancel()
     with pytest.raises(asyncio.CancelledError):
         await pending
@@ -1000,8 +1012,7 @@ async def test_a_long_action_is_shown_whole_across_blocks(bot, slack, engine) ->
     ask, script = writing(command + "'")
     engine.scripts.append(script)
     await bot.handle(direct("comenta el PR 7"))
-    await asyncio.sleep(0.01)
-    approval_id, ts, posted = approval_in(slack)
+    approval_id, ts, posted = await pending_approval(slack)
     pieces = [block for block in posted["blocks"] if block["type"] == "rich_text"]
     assert len(pieces) > 1 and shown_action(posted) == command + "'"
     assert all(len(block["elements"][0]["elements"][0]["text"]) <= 3000 for block in pieces)
@@ -1021,8 +1032,7 @@ async def test_approval_falls_back_to_plain_blocks(bot, slack, engine) -> None:
 
     slack.chat_postMessage = picky
     await bot.handle(direct("comenta el PR 7"))
-    await asyncio.sleep(0.01)
-    approval_id, ts, posted = approval_in(slack)
+    approval_id, ts, posted = await pending_approval(slack)
     code = posted["blocks"][1]["text"]["text"]
     assert code.startswith("```gh pr comment 7") and "Falta un test." in code
     await bot.on_action(click(approval_id, ts))
@@ -1050,7 +1060,7 @@ async def test_shutdown_rejects_what_was_waiting(bot, slack, engine) -> None:
     ask, script = writing()
     engine.scripts.append(script)
     await bot.handle(direct("comenta el PR 7"))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     await bot.shutdown(timeout=1)
     assert ask.result.behavior == "deny" and "Kage se cerró" in ask.result.message
 
@@ -1066,8 +1076,7 @@ async def test_bolt_delivers_button_clicks(bot, slack, engine) -> None:
     ask, script = writing()
     engine.scripts.append(script)
     await bot.handle(direct("comenta el PR 7"))
-    await asyncio.sleep(0.01)
-    approval_id, ts, _ = approval_in(slack)
+    approval_id, ts, _ = await pending_approval(slack)
     body = {**click(approval_id, ts), "team": {"id": "T1"}, "api_app_id": "A1", "token": "x"}
     response = await app.async_dispatch(AsyncBoltRequest(body=body, mode="socket_mode"))
     assert response.status == 200
@@ -1097,15 +1106,14 @@ async def test_buttons_left_by_a_previous_process_do_nothing(bot, slack) -> None
 
 async def test_the_reason_cannot_smuggle_formatting_either(bot, slack, engine) -> None:
     # El motivo cita trozos del comando: no puede colar líneas ni controles de terminal.
-    command = "gh 'pr\x1b[1A\x1b[2K' 'comment\n│ gh pr view 7' 7 --body x"
+    command = "gh 'pr\u202e\u200b' 'comment\n│ gh pr view 7' 7 --body x"
     ask, script = writing(command)
     engine.scripts.append(script)
     await bot.handle(direct("comenta el PR 7"))
-    await asyncio.sleep(0.01)
-    approval_id, ts, posted = approval_in(slack)
+    approval_id, ts, posted = await pending_approval(slack)
     head = posted["blocks"][0]["text"]["text"]
-    assert "\x1b" not in head and head.count("\n") == 1  # solo el salto tras el título
-    assert "\\u001b[1A" in head
+    assert "\u202e" not in head and head.count("\n") == 1  # solo el salto tras el título
+    assert "\\u202e" in head
     await bot.on_action(click(approval_id, ts, action=slack_app.REJECT_ACTION))
     await bot.drain()
 
@@ -1118,8 +1126,7 @@ async def test_waiting_for_a_person_does_not_hold_a_job_slot(
     ask, script = writing()
     engine.scripts += [script, simple("otro hilo, mientras tanto")]
     await bot.handle(direct("comenta el PR 7", ts="200.1"))
-    await asyncio.sleep(0.01)
-    approval_id, ts, _ = approval_in(slack)
+    approval_id, ts, _ = await pending_approval(slack)
 
     # Con un solo puesto, otro hilo trabaja mientras el primero espera a la persona.
     await bot.handle(direct("otra cosa", ts="300.1"))
@@ -1142,12 +1149,11 @@ async def test_a_job_resumes_in_the_queue_after_its_approval(
     ask, script = writing()
     engine.scripts += [script, [fakes.init(), gate, fakes.says("b"), fakes.done("b")]]
     await bot.handle(direct("comenta el PR 7", ts="200.1"))
-    await asyncio.sleep(0.01)
-    approval_id, ts, _ = approval_in(slack)
+    approval_id, ts, _ = await pending_approval(slack)
     await bot.handle(direct("otra cosa", ts="300.1"))  # ocupa el puesto libre
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     await bot.on_action(click(approval_id, ts))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     assert ask.result is None  # aprobada, pero espera su turno para seguir
     assert "⏳ En cola…" in slack.texts("update")
     gate.set()
@@ -1304,11 +1310,11 @@ async def test_replying_to_a_trigger_result_continues_with_a_person(
     # Ana responde en el hilo del mensaje que le llegó, en su mensaje directo con el bot.
     reply = direct("publícala como comentario", ts="950.1", thread_ts="900.000001")
     await bot.handle({**reply, "channel": "D0ANA"})
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     follow_up = engine.connections[1]
     assert follow_up.options.resume == "sid-pr"  # la misma conversación de la revisión
     assert "Aprobaciones: disponibles" in follow_up.prompt
-    approval_id, ts, asked = approval_in(slack)
+    approval_id, ts, asked = await pending_approval(slack)
     assert shown_action(asked) == publish.input["command"]
     await bot.on_action(click(approval_id, ts, channel="D0ANA"))
     await bot.drain()
@@ -1327,9 +1333,9 @@ async def test_unattended_jobs_take_a_slot_and_stop_on_shutdown(
         interface="disparador",
     )  # fmt: skip
     background = asyncio.ensure_future(bot.run_unattended(request, "resumen-1"))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     await bot.handle(direct("hola"))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(PAUSE)
     assert len(engine.connections) == 1 and "⏳ En cola…" in slack.texts("post")
 
     await bot.shutdown(timeout=1)

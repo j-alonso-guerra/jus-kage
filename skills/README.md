@@ -48,5 +48,5 @@ skills:
 
 ## Skills previstas
 
-`revisar-pr`, `crear-tarea` y `resumen-diario`. La última también la lanza el disparador
-del mismo nombre.
+`revisar-pr`, `crear-tarea`, `resumen-diario` (que también lanza el disparador del mismo
+nombre) y `tarea-a-pr`, que cambia código en un taller y lo sube como PR.

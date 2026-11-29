@@ -94,7 +94,7 @@ def test_invalid_skills(layout: Layout, content: str) -> None:
 
 def test_shipped_skills_load() -> None:
     skills = load_skills(REPO_ROOT / "skills")
-    assert set(skills) == {"revisar-pr", "crear-tarea", "resumen-diario"}
+    assert set(skills) == {"revisar-pr", "crear-tarea", "resumen-diario", "tarea-a-pr"}
 
 
 @pytest.fixture
@@ -166,3 +166,46 @@ def test_daily_summary_skill_routes_and_stays_out_of_the_way(shipped) -> None:
         assert skill is None or skill.name != "resumen-diario", prompt
     summary = shipped["resumen-diario"]
     assert summary.mcp == ("tareas",) and "solo lectura" in summary.instructions
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "implementa la tarea 41",
+        "Implementa el reintento de cobros cuando el proveedor responde 503",
+        "haz un PR con el arreglo del login",
+        "abre un pull request para la tarea 41",
+        "aplica los cambios que pidieron en el PR 7",
+        "sube el arreglo al PR 7",
+        "arregla el PR 7: fallan los checks",
+        "arregla los checks del PR 7",
+        "corrige lo que comentaron en el pull request 12",
+        "desarrolla la tarea 41",
+        "programa el endpoint de cobros",
+        "/tarea-a-pr acme-inc/api#41",
+    ],
+)
+def test_change_requests_route_to_the_task_to_pr_skill(shipped, prompt: str) -> None:
+    skill, _ = route(prompt, shipped)
+    assert skill is not None and skill.name == "tarea-a-pr", prompt
+
+
+def test_task_to_pr_skill_does_not_steal_other_requests(shipped) -> None:
+    assert route("revisa el PR 7", shipped)[0].name == "revisar-pr"
+    assert route("crea una tarea para arreglar el login", shipped)[0].name == "crear-tarea"
+    for prompt in (
+        "abre el PR 7 y dime qué issues cierra",
+        "¿qué cambios trae el PR 7?",
+        "explícame cómo se implementa el reintento de cobros",
+        "¿quién arregló el login?",
+        "programa una reunión con Ana para mañana",
+        "desarrolla esta idea en dos párrafos",
+        "haz un resumen de los cambios del PR 7",
+        "resuelve mi duda sobre el PR 7",
+        "corrige la descripción del PR 7",
+        "sube el volumen de los avisos del PR 7",
+    ):
+        skill = route(prompt, shipped)[0]
+        assert skill is None or skill.name != "tarea-a-pr", prompt
+    skill = shipped["tarea-a-pr"]
+    assert "mcp__taller__abrir" in skill.instructions and "--draft" in skill.instructions
