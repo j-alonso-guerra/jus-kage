@@ -269,6 +269,9 @@ async def publish(
         base["ts"] = ts
     else:
         call = client.chat_postMessage
+        # Un enlace en una respuesta es una referencia: que Slack no despliegue debajo la
+        # vista previa de cada uno.
+        base.update(unfurl_links=False, unfurl_media=False)
         if thread_ts is not None:
             base["thread_ts"] = thread_ts
     if markdown is None:
