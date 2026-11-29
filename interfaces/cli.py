@@ -13,7 +13,7 @@
     kage slack [--probar]             atender Slack (o solo comprobar la configuración)
     kage disparadores                 qué disparadores tiene el perfil y cuándo corrieron
     kage disparar <nombre>            correr un disparador ahora
-    kage servicio [instalar|quitar]   la unidad de systemd que mantiene `kage slack` corriendo
+    kage servicio [instalar|quitar]   el servicio (systemd o launchd) que mantiene `kage slack`
 
 Dentro del chat: `/modelo <nombre>` cambia el modelo y `salir` termina.
 
@@ -737,24 +737,20 @@ def _service(ctx: _Context, words: list[str]) -> int:
     action = words[0] if words else ""
     if action == "instalar" and len(words) == 1:
         path = service.install(ctx.layout, profile)
-        print(f"Unidad escrita en {path}\n\n{service.next_steps(profile)}")
+        print(f"Servicio escrito en {path}\n\n{service.next_steps(profile)}")
         return 0
     if action == "quitar" and len(words) == 1:
         path = service.remove(profile)
         if path is None:
-            print(f"No hay ninguna unidad instalada para el perfil {profile}.")
+            print(f"No hay ningún servicio instalado para el perfil {profile}.")
             return 1
-        name = service.unit_name(profile)
-        print(
-            f"Unidad borrada: {path}\nSi estaba activa:\n"
-            f"  systemctl --user disable --now {name}\n  systemctl --user daemon-reload"
-        )
+        print(f"Archivo borrado: {path}\n{service.removal_steps(profile)}")
         return 0
     if words:
         print("Uso: kage servicio [instalar|quitar]")
         return 2
     print(service.unit_text(ctx.layout, profile), end="")
-    print(f"\n# Iría en {service.unit_path(profile)}. Para escribirla: kage servicio instalar")
+    print(f"\n# Iría en {service.unit_path(profile)}. Para escribirlo: kage servicio instalar")
     return 0
 
 

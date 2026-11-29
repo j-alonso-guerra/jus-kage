@@ -5,7 +5,8 @@ Tiene un núcleo que es tuyo y no cambia entre trabajos, y un perfil por empresa
 enchufa y se desenchufa. La especificación completa está en [PLAN.md](PLAN.md).
 
 **Estado: las cuatro fases del plan.** Agente por CLI y por Slack, con escritura bajo
-aprobación, disparadores, servicio de systemd y flujo de tarea a PR en un taller aparte.
+aprobación, disparadores, servicio (systemd o launchd) y flujo de tarea a PR en un taller
+aparte.
 
 ## Uso
 
@@ -70,7 +71,7 @@ kage/
 │  ├─ cli.py              la CLI
 │  ├─ slack_app.py        la app de Slack: Bolt en Socket Mode
 │  ├─ triggers.py         los disparadores y su planificador
-│  └─ service.py          la unidad de systemd
+│  └─ service.py          el servicio: unidad de systemd o agente de launchd
 ├─ docs/                  manifiesto de la app de Slack
 ├─ profiles/
 │  ├─ personal/           perfil personal (se versiona)
@@ -365,23 +366,42 @@ Lo que recuerdan (qué PR ya se revisó y en qué commit) está en
 
 ## Servicio
 
-Para que Kage atienda Slack y lance los disparadores sin una terminal abierta:
+Para que Kage atienda Slack y lance los disparadores sin una terminal abierta. Es un
+servicio del usuario, uno por perfil, que corre `kage slack`:
 
 ```bash
-kage --profile <perfil> servicio            # muestra la unidad de systemd
+kage --profile <perfil> servicio            # muestra la definición del servicio
 kage --profile <perfil> servicio instalar   # la escribe y dice cómo activarla
+kage --profile <perfil> servicio quitar     # la borra y dice cómo pararlo
+```
+
+Si el proceso muere o no hay red, vuelve a arrancar a los 30 segundos y sigue
+intentándolo. Si lo que falla es la configuración (un token rechazado, un perfil que no
+existe), no se relanza: reintentar no lo arregla, y el motivo queda en el registro.
+
+**En Linux** es una unidad de systemd (`~/.config/systemd/user/kage-<perfil>.service`):
+
+```bash
 systemctl --user daemon-reload
 systemctl --user enable --now kage-<perfil>.service
 loginctl enable-linger                      # que siga sin sesión abierta y arranque solo
 journalctl --user -u kage-<perfil>.service -f
 ```
 
-Es una unidad del usuario, una por perfil, que corre `kage slack`. Si el proceso muere o no
-hay red, systemd lo reinicia a los 30 segundos y sigue intentándolo. Si lo que falla es la
-configuración (un token rechazado, un perfil que no existe), no lo reinicia: reintentar no
-lo arregla, y el motivo queda en `journalctl`.
+**En macOS** es un agente de launchd (`~/Library/LaunchAgents/local.kage.<perfil>.plist`):
 
-La unidad guarda la ruta de Kage, la del Python con el que se instaló y el `PATH` de ese
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.kage.<perfil>.plist
+launchctl kickstart -k gui/$(id -u)/local.kage.<perfil>   # reiniciarlo tras cambiar el perfil
+launchctl bootout gui/$(id -u)/local.kage.<perfil>        # pararlo
+tail -f ~/Library/Logs/kage-<perfil>.log
+```
+
+Un agente de launchd arranca al iniciar sesión y vive mientras la sesión está abierta: con
+la máquina dormida no atiende, y al despertar sigue. Su registro es un archivo que nadie
+rota.
+
+El servicio guarda la ruta de Kage, la del Python con el que se instaló y el `PATH` de ese
 momento, para encontrar `gh` y `git`. Si mueves Kage o cambias de entorno, vuelve a correr
 `kage servicio instalar`.
 
