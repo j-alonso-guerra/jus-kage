@@ -101,6 +101,9 @@ class Token:
     dynamic: bool = False  # contiene algo que el shell expande: $x, $(…), `…`, {a,b}, =cmd
     glob: bool = False  # contiene *, ? o [ sin comillas
     comment: bool = False  # el texto de un comentario, sin la almohadilla
+    # Cuántos caracteres del principio están escritos tal cual: sin comillas, sin barras
+    # y sin salir de una variable. `for` es una palabra reservada; `'for'`, un programa.
+    literal: int = field(default=0, compare=False)
 
 
 _OPERATOR_CHARS = ";&|<>"
@@ -114,13 +117,65 @@ _OPERATORS = (
 )  # fmt: skip
 
 
-def lex(command: str) -> list[Token] | None:
+_VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# `${x%patrón}` y sus hermanas quitan un trozo del final (`%`, `%%`) o del principio (`#`,
+# `##`). Solo con patrones de letras, cifras, signos corrientes y los comodines `*` y `?`.
+_CUT = re.compile(r"(%%|%|##|#)([A-Za-z0-9_.:/@,+*?-]+)\}")
+
+
+def _cut(value: str, operator: str, pattern: str) -> str:
+    """Lo que queda de un valor al quitarle el trozo que casa con un patrón, como en el shell."""
+    regex = re.compile(
+        "".join(
+            ".*" if char == "*" else "." if char == "?" else re.escape(char) for char in pattern
+        ),
+        re.S,
+    )
+    if operator in ("#", "##"):
+        cuts = [end for end in range(len(value) + 1) if regex.fullmatch(value, 0, end)]
+        if not cuts:
+            return value
+        return value[min(cuts) if operator == "#" else max(cuts) :]
+    cuts = [start for start in range(len(value) + 1) if regex.fullmatch(value, start)]
+    if not cuts:
+        return value
+    return value[: max(cuts) if operator == "%" else min(cuts)]
+
+
+def _expansion(command: str, at: int, variables: Mapping[str, str]) -> tuple[str, int] | None:
+    """El valor de la variable escrita en `command[at]` (un `$`) y dónde termina su escritura.
+
+    None si no es una variable conocida, o si está escrita de una forma que bash y zsh no
+    leen igual: para zsh, `$x[1]` es un trozo de `x` y `$x:t` le aplica un modificador.
+    Tampoco cuando el resultado queda vacío: sin comillas, el shell quitaría la palabra.
+    """
+    braced = command.startswith("{", at + 1)
+    name = _VARIABLE.match(command, at + 2 if braced else at + 1)
+    if name is None or name.group() not in variables:
+        return None
+    value, end = variables[name.group()], name.end()
+    if not braced:
+        return None if command[end : end + 1] in ("[", ":") else (value, end)
+    if command.startswith("}", end):
+        return value, end + 1
+    cut = _CUT.match(command, end)
+    if cut is None:
+        return None
+    value = _cut(value, cut.group(1), cut.group(2))
+    return (value, cut.end()) if value else None
+
+
+def lex(command: str, variables: Mapping[str, str] | None = None) -> list[Token] | None:
     """Divide un comando en palabras y operadores, como lo haría el shell.
 
     Devuelve None si el comando no se puede analizar (comillas sin cerrar, etc.) o si
     lleva algo que bash y zsh leen distinto. Es un analizador propio y no `shlex` porque
     aquí importa saber qué quedó dentro de comillas: `shlex` trata `#` y los saltos de
     línea distinto del shell, y esa diferencia serviría para esconder un comando.
+
+    Con `variables`, donde el shell pondría el valor de una de ellas (`$x`, `${x}`, fuera
+    de comillas simples) la palabra lo lleva ya puesto. Los valores no traen espacios ni
+    comodines, así que el shell tampoco los parte ni los expande.
     """
     if any((ord(char) < 32 and char not in "\n\t") or char == "\x7f" for char in command):
         # Un retorno de carro u otro carácter de control: a la vista parece un espacio,
@@ -129,19 +184,21 @@ def lex(command: str) -> list[Token] | None:
     tokens: list[Token] = []
     buffer: list[str] = []
     started = dynamic = glob = quoted = equals = False
+    literal = 0
     index, length = 0, len(command)
 
     def reset() -> None:
-        nonlocal started, dynamic, glob, quoted, equals
+        nonlocal started, dynamic, glob, quoted, equals, literal
         buffer.clear()
         started = dynamic = glob = quoted = equals = False
+        literal = 0
 
     def flush() -> None:
         if started:
             text = "".join(buffer)
             # En zsh, `=nombre` al empezar una palabra se cambia por la ruta de ese programa.
             expands = dynamic or (equals and len(text) > 1)
-            tokens.append(Token(text, dynamic=expands, glob=glob))
+            tokens.append(Token(text, dynamic=expands, glob=glob, literal=literal))
         reset()
 
     while index < length:
@@ -173,6 +230,13 @@ def lex(command: str) -> list[Token] | None:
                     if command[index + 1] != "\n":
                         buffer.append(command[index + 1])
                     index += 2
+                    continue
+                known = (
+                    _expansion(command, index, variables) if inner == "$" and variables else None
+                )
+                if known is not None:
+                    buffer.append(known[0])
+                    index = known[1]
                     continue
                 if inner in "$`":
                     dynamic = True
@@ -210,6 +274,14 @@ def lex(command: str) -> list[Token] | None:
                 return None
             tokens.append(Token(operator, op=True))
         else:
+            known = _expansion(command, index, variables) if char == "$" and variables else None
+            if known is not None:
+                buffer.append(known[0])
+                # Lo que sale de una variable no es texto escrito tal cual: una cifra que
+                # venga de ahí no es el número de un descriptor (`$n>archivo`).
+                started = quoted = True
+                index = known[1]
+                continue
             if char in "$`{}":
                 dynamic = True
             elif char in "*?[":
@@ -218,6 +290,8 @@ def lex(command: str) -> list[Token] | None:
                 equals = True
             buffer.append(char)
             started = True
+            if not quoted:
+                literal += 1
             index += 1
     flush()
     return tokens
@@ -230,6 +304,9 @@ class SimpleCommand:
     reads: list[Token] = field(default_factory=list)
     before: str = ""  # el operador que lo precede (`&&`, `|`, `;`…); vacío si es el primero
     after: str = ""  # el operador que lo sigue; vacío si es el último
+    # Su lista (`a && b || c &`) termina en `&`. bash la manda entera a otro proceso y zsh
+    # solo el final: lo que este comando cambie del shell puede no valer para lo que sigue.
+    background: bool = False
 
 
 @dataclass
@@ -239,9 +316,12 @@ class ParsedCommand:
     comments: list[str] = field(default_factory=list)
 
 
-def parse(command: str) -> ParsedCommand | None:
-    """Separa un comando compuesto en comandos simples con sus redirecciones."""
-    tokens = lex(command)
+def parse(command: str, variables: Mapping[str, str] | None = None) -> ParsedCommand | None:
+    """Separa un comando compuesto en comandos simples con sus redirecciones.
+
+    Con `variables`, cada palabra lleva puesto el valor de las que nombra (ver `lex`).
+    """
+    tokens = lex(command, variables)
     if tokens is None:
         return None
     commands: list[SimpleCommand] = []
@@ -291,15 +371,118 @@ def parse(command: str) -> ParsedCommand | None:
         current = SimpleCommand(before=token.text)
     if current.words or current.writes or current.reads:
         commands.append(current)
+    start = 0
+    for position, simple in enumerate(commands):
+        if simple.after in _CHAINED:
+            continue  # la lista sigue
+        if simple.after in _BACKGROUND:
+            for inside in commands[start : position + 1]:
+                inside.background = True
+        start = position + 1
     return ParsedCommand(commands, is_complex, comments)
+
+
+def _assigned_name(simple: SimpleCommand) -> str | None:
+    """El nombre de la variable, si un comando es una asignación y nada más: `F=valor`."""
+    if len(simple.words) != 1 or simple.writes or simple.reads:
+        return None
+    token = simple.words[0]
+    match = _ASSIGNMENT.match(token.text)
+    # El nombre y el `=` van escritos tal cual: `'F=x'` es un programa con ese nombre.
+    return match.group()[:-1] if match and match.end() <= token.literal else None
+
+
+@dataclass(frozen=True)
+class _Loop:
+    """Un bucle `for x in a b c; do …; done` con los valores a la vista."""
+
+    name: str
+    values: tuple[str, ...]
+    start: int  # el comando que lleva el `do`
+    end: int  # el `done`
+
+
+def _reserved(token: Token, word: str) -> bool:
+    """Si una palabra es esa palabra reservada: escrita tal cual, sin comillas ni variables."""
+    return token.text == word and token.literal == len(word)
+
+
+def _loop_at(commands: Sequence[SimpleCommand], index: int) -> _Loop | None:
+    """El bucle `for` que empieza en un comando, si es de los que se pueden leer enteros.
+
+    Hace falta que la lista de valores esté escrita en la propia línea: así se sabe
+    cuántas vueltas da y con qué valor cada una. Cualquier otra forma (`while`, `for`
+    sobre un comodín o sobre la salida de un comando) no se reconoce, y lo que no se
+    reconoce pide aprobación.
+    """
+    head = commands[index]
+    words = head.words
+    if len(words) < 4 or head.writes or head.reads or head.after not in (";", "\n"):
+        return None
+    if not (_reserved(words[0], "for") and _reserved(words[2], "in")):
+        return None
+    name, values = words[1], words[3:]
+    if len(values) > _MAX_LOOP_VALUES:
+        return None
+    if name.literal != len(name.text) or not _own_variable(name.text):
+        return None
+    if any(v.dynamic or v.glob or not _PLAIN_VALUE.fullmatch(v.text) for v in values):
+        return None
+    start = index + 1
+    if start >= len(commands) or not commands[start].words:
+        return None
+    if not _reserved(commands[start].words[0], "do"):
+        return None
+    for end in range(start + 1, len(commands)):
+        last = commands[end].words
+        if len(last) == 1 and _reserved(last[0], "done"):
+            return _Loop(name.text, tuple(v.text for v in values), start, end)
+    return None
 
 
 # Tras estos operadores un comando corre siempre; tras `&&` o `||`, según cómo fue el anterior.
 _UNCONDITIONAL = frozenset({"", ";", "\n", "&", "&|", "&!"})
+# Los que encadenan comandos dentro de una misma lista, y los que la mandan a segundo plano.
+_CHAINED = frozenset({"&&", "||", "|", "|&"})
+_BACKGROUND = frozenset({"&", "&|", "&!"})
 # Y con estos detrás corre aparte (en una tubería o en segundo plano): no mueve al shell.
 _DETACHED = frozenset({"|", "|&", "&", "&|", "&!"})
 
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# Un valor que el shell deja tal cual al sacarlo de una variable: sin espacios que lo
+# partan, sin comodines y sin `~`, `=` ni nada que haya que entrecomillar.
+_PLAIN_VALUE = re.compile(r"[A-Za-z0-9_.:/@,+-]+")
+# Variables que una línea puede definir para su propio uso: nombres de hasta tres letras
+# o cifras, que ni bash ni zsh reservan para nada, y unos pocos nombres corrientes.
+_SHORT_VARIABLE = re.compile(r"[A-Za-z][A-Za-z0-9]{0,2}")
+_COMMON_VARIABLES = frozenset(
+    {
+        "repo", "file", "name", "item", "task", "line", "base", "head", "branch", "owner",
+        "number", "tarea", "rama",
+    }
+)  # fmt: skip
+# Vueltas que se leen de un bucle. Con más, se pide aprobación como si no se entendiera.
+_MAX_LOOP_VALUES = 100
+# Y cuánto texto se está dispuesto a releer en una línea, entre vueltas y variables.
+_REREAD_BUDGET = 3_000_000
+# Las cortas que sí significan algo para el shell.
+_SHELL_VARIABLES = frozenset(
+    {"IFS", "PWD", "UID", "GID", "TTY", "ENV", "TZ", "PS0", "PS1", "PS2", "PS3", "PS4"}
+)
+
+
+def _own_variable(name: str) -> bool:
+    """Si una línea puede definir esta variable sin cambiar nada más.
+
+    `PATH`, `IFS`, `HOME` o `GIT_DIR` cambian qué hace el shell o los programas que lanza,
+    y en zsh también `path` o `options`. Tampoco valen las que ya están en el entorno:
+    darles otro valor se lo cambia a todo lo que el shell lance después.
+    """
+    short = _SHORT_VARIABLE.fullmatch(name) is not None
+    common = name.lower() in _COMMON_VARIABLES and (name.islower() or name.isupper())
+    return (short or common) and name not in _SHELL_VARIABLES and name not in os.environ
+
+
 _SAFE_ENV = frozenset({"LANG", "LC_ALL", "LC_CTYPE", "TZ", "NO_COLOR", "CLICOLOR", "COLUMNS"})
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 
@@ -977,12 +1160,7 @@ class Policy:
         if parsed is None:
             decision = _ask("no se pudo analizar el comando")
         else:
-            decision = _free()
-            for simple in parsed.commands:
-                pushes = len(shell.pushes)
-                decision = _worst(decision, self._classify_simple(simple, shell, depth))
-                if len(shell.pushes) == pushes and not _only_cd(simple):
-                    others += 1
+            decision, others = self._walk(command, parsed, shell, depth)
             if parsed.complex:
                 decision = _noting(decision, "usa subshells, here-docs o sustituciones")
             for comment in parsed.comments:
@@ -1022,6 +1200,113 @@ class Policy:
                     return _never(label)
         return decision
 
+    def _walk(
+        self, command: str, parsed: ParsedCommand, shell: _Shell, depth: int
+    ) -> tuple[Decision, int]:
+        """Recorre los comandos de una línea en el orden en que corren.
+
+        Lleva la cuenta de las variables que la propia línea define con un valor escrito
+        (`F=ruta`, `for x in a b`). Donde el shell pondría ese valor, la política lee la
+        palabra con el valor ya puesto, y cada vuelta de un bucle se mira con el suyo: lo
+        que se clasifica es lo que va a correr. Una variable de la que no se sabe el
+        valor sigue siendo una expansión del shell, y eso pide aprobación.
+
+        Devuelve la decisión y cuántos comandos no son ni un `cd` ni una subida.
+        """
+        variables: dict[str, str] = {}
+        commands = parsed.commands
+        decision, others = _free(), 0
+        unreadable = _ask("no se pudo analizar el comando")
+
+        budget = _REREAD_BUDGET
+
+        def reread() -> bool:
+            """Vuelve a leer la línea con las variables de ahora. La forma no cambia."""
+            nonlocal commands, budget
+            budget -= len(command)
+            if budget < 0:
+                return False  # demasiado trabajo para una línea: que la vea una persona
+            again = parse(command, variables)
+            if again is None or len(again.commands) != len(commands):
+                return False
+            commands = again.commands
+            return True
+
+        def step(simple: SimpleCommand, where: _Shell) -> tuple[Decision, bool]:
+            """Clasifica un comando. Dice también si cambió lo que se sabe de las variables."""
+            nonlocal others
+            name = _assigned_name(simple)
+            spelled = " ".join(word.text for word in simple.words)
+            if variables and any(pattern.search(spelled) for pattern in self.deny_bash):
+                # Partir un comando prohibido entre variables no lo vuelve otro comando.
+                others += 1
+                return _never("coincide con una regla `deny_bash` del perfil"), False
+            if name is None:
+                pushes = len(where.pushes)
+                result = self._classify_simple(simple, where, depth)
+                if len(where.pushes) == pushes and not _only_cd(simple):
+                    others += 1
+                return result, False
+            others += 1
+            token = simple.words[0]
+            value = token.text[len(name) + 1 :]
+            # Tiene que ejecutarse seguro y en este shell: tras un `&&` puede no hacerlo, y
+            # en una tubería o en segundo plano se queda en otro proceso.
+            certain = (
+                simple.before in _UNCONDITIONAL
+                and simple.after not in _DETACHED
+                and not simple.background
+            )
+            written = not (token.dynamic or token.glob) and _PLAIN_VALUE.fullmatch(value)
+            if certain and written and _own_variable(name):
+                variables[name] = value
+                where.after_cd = False
+                return _free(), True
+            known = variables.pop(name, None) is not None  # ya no se sabe cuánto vale
+            return self._classify_simple(simple, where, depth), known
+
+        index = 0
+        while index < len(commands):
+            loop = _loop_at(commands, index)
+            if loop is None:
+                result, changed = step(commands[index], shell)
+                decision = _worst(decision, result)
+                if changed and not reread():
+                    return unreadable, others + 1
+                index += 1
+                continue
+            others += 1
+            # Las redirecciones del `done` valen para el bucle entero, y el shell las abre
+            # antes de la primera vuelta: se leen con las variables de este momento.
+            closing = replace(commands[loop.end], words=[])
+            decision = _worst(decision, self._classify_simple(closing, shell, depth))
+            inner = replace(shell)  # lo que un `cd` haga dentro no se da por sabido fuera
+            touched = {loop.name}
+            for value in loop.values:
+                variables[loop.name] = value
+                if not reread():
+                    return unreadable, others
+                for position in range(loop.start, loop.end):
+                    simple = commands[position]
+                    if position == loop.start:
+                        simple = replace(simple, words=simple.words[1:])  # sin el `do`
+                        if not (simple.words or simple.writes or simple.reads):
+                            continue
+                    touched.add(_assigned_name(simple) or loop.name)
+                    result, changed = step(simple, inner)
+                    decision = _worst(decision, result)
+                    if changed and not reread():
+                        return unreadable, others
+            if inner.cwd != shell.cwd:
+                decision = _worst(decision, _ask("un `cd` dentro de un bucle"))
+            # Fuera del bucle ya no se da por sabido el valor de lo que cambió dentro.
+            for name in touched:
+                variables.pop(name, None)
+            if not reread():
+                return unreadable, others
+            index = loop.end + 1
+        return decision, others
+
     def _classify_simple(self, simple: SimpleCommand, shell: _Shell, depth: int) -> Decision:
         base = shell.cwd  # las redirecciones se abren antes de que el comando cambie de carpeta
         words = list(simple.words)
@@ -1035,10 +1320,10 @@ class Policy:
 
         is_cd = bool(words) and words[0].text == "cd"
         sure = simple.before in _UNCONDITIONAL or (simple.before == "&&" and shell.after_cd)
-        if is_cd and not (sure and simple.after not in _DETACHED):
+        if is_cd and not (sure and simple.after not in _DETACHED and not simple.background):
             # Si este `cd` puede no ejecutarse (va tras un `&&` o un `||`) o no mueve al
-            # shell (va en una tubería o en segundo plano), lo que sigue correría en una
-            # carpeta distinta de la que se lee aquí.
+            # shell (va en una tubería o en segundo plano, él o la lista de la que forma
+            # parte), lo que sigue correría en una carpeta distinta de la que se lee aquí.
             decision = _ask("`cd` que puede no ejecutarse o no cambiar de carpeta")
         else:
             decision = self._classify_argv(words, shell, depth) if words else _free()

@@ -66,6 +66,13 @@ def policy(dirs: dict[str, Path]) -> Policy:
     )
 
 
+@pytest.fixture(autouse=True)
+def short_variables_are_free(monkeypatch) -> None:
+    """Estas pruebas definen variables cortas: que el entorno de quien las corre no las traiga."""
+    for name in ("b", "c", "d", "f", "n", "p", "r", "t", "F", "repo"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def bash(policy: Policy, command: str) -> Level:
     return policy.classify("Bash", {"command": command}).level
 
@@ -1491,6 +1498,10 @@ def test_cd_only_counts_when_it_surely_runs(
         f"false || cd {workshop}; echo x > nota.txt",
         f"cd {workshop} | cat; echo x > nota.txt",  # en una tubería no mueve al shell
         f"cd {workshop} & echo x > nota.txt",
+        # bash manda a segundo plano la lista entera, con su `cd`; zsh, solo el final.
+        f"cd {workshop} && true & echo x > nota.txt",
+        f"cd {workshop} || true & echo x > nota.txt",
+        f"cd {workshop} && true | cat & echo x > nota.txt",
         f"cd {workshop}/no-existe; echo x > nota.txt",  # fallaría, y lo demás seguiría
         f"cd -P {workshop} && echo x > nota.txt",
         f"cd {repo} {workshop} && echo x > nota.txt",
@@ -1997,3 +2008,205 @@ def test_a_pattern_that_looks_like_a_path_is_not_a_file(
         f"git -C {repo} diff /etc/hosts /dev/null",
     ):
         assert bash(policy, command) is ASK, command
+
+
+# ------------------------------------------------------- variables y bucles `for`
+
+
+def test_lexer_puts_a_known_variable_where_the_shell_would() -> None:
+    line = 'a $v ${v} "$v" \'$v\' \\$v x$v ${v}y $vv $v[1] $v:t ${v%%:*} "<${v##*:}>" $v>f'
+    tokens = lex(line, {"v": "p:q"})
+    assert tokens is not None
+    words = [token.text for token in tokens if not token.op]
+    assert words == [
+        "a", "p:q", "p:q", "p:q", "$v", "$v", "xp:q", "p:qy", "$vv", "$v[1]", "$v:t", "p", "<q>",
+        "p:q", "f",
+    ]  # fmt: skip
+    # Lo que no se cambió por un valor sigue siendo algo que el shell va a expandir. Para
+    # zsh, `$v[1]` es un trozo de `v` y `$v:t` le aplica un modificador: no se adivinan.
+    assert [token.text for token in tokens if token.dynamic] == ["$vv", "$v[1]", "$v:t"]
+    # Una cifra que sale de una variable no es el número de un descriptor.
+    numbered = parse("a $n>f", {"n": "2"})
+    assert numbered is not None and [w.text for w in numbered.commands[0].words] == ["a", "2"]
+    assert lex("a $v") == lex("a $v", {}) == lex("a $v", {"otra": "x"})
+
+
+def test_lexer_knows_which_words_are_written_as_they_are() -> None:
+    tokens = lex("for 'for' fo\\r F=x 'F=x' F\\=x \"F\"=x $v=x", {"v": "F"})
+    assert tokens is not None
+    assert [(token.text, token.literal) for token in tokens] == [
+        ("for", 3), ("for", 0), ("for", 2), ("F=x", 3), ("F=x", 0), ("F=x", 1), ("F=x", 0),
+        ("F=x", 0),
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("value", "cut", "left"),
+    [
+        ("a:b:c", "%%:*", "a"),
+        ("a:b:c", "%:*", "a:b"),
+        ("a:b:c", "##*:", "c"),
+        ("a:b:c", "#*:", "b:c"),
+        ("x/y/z.txt", "##*/", "z.txt"),
+        ("x/y/z.txt", "%/*", "x/y"),
+        ("x/y/z.txt", "%.*", "x/y/z"),
+        ("abc", "%x", "abc"),  # no casa: queda igual
+        ("abc", "#*", "abc"),  # lo más corto que casa con `*` es nada
+        ("abc", "%%?", "ab"),
+    ],
+)
+def test_cutting_a_value_follows_the_shell(value: str, cut: str, left: str) -> None:
+    tokens = lex("a ${v" + cut + "}", {"v": value})
+    assert tokens is not None and tokens[1].text == left and not tokens[1].dynamic
+
+
+def test_a_loop_over_written_values_is_read_one_turn_at_a_time(policy: Policy) -> None:
+    """Con los valores a la vista, lo que se clasifica es lo que corre en cada vuelta."""
+    for command in (
+        'for c in ABC-1 ABC-2; do echo "=== $c"; gh search prs "$c" --owner acme-inc; done 2>&1',
+        "for n in 1 2 3; do gh pr view $n -R acme-inc/api --json title; done",
+        "for n in 1 2 3\ndo\n  gh pr view ${n} -R acme-inc/api\ndone",
+        'for p in api:12 web:7; do r=${p%%:*}; n=${p##*:}; echo "$r#$n"; '
+        "gh pr view $n -R acme-inc/$r; done",
+        "for f in a b; do echo $f; done | sort | head -3",
+        "for repo in api web; do gh pr list -R acme-inc/${repo} --limit 5; done",
+        "n=7; for r in api web; do gh pr view $n -R acme-inc/$r; done; gh pr checks $n",
+    ):
+        assert bash(policy, command) is FREE, command
+
+
+def test_what_a_loop_runs_keeps_its_level(
+    policy: Policy, dirs: dict[str, Path], workshop: Path
+) -> None:
+    repo, secret = dirs["repo"], dirs["home"] / ".ssh" / "id_ed25519"
+    assert bash(policy, "for n in 1 2; do gh pr comment $n --body hola; done") is ASK
+    assert bash(policy, "for n in 1 2; do gh pr view $n; gh pr merge $n; done") is NEVER
+    assert bash(policy, "for d in a b; do rm -rf $d; done") is NEVER
+    assert bash(policy, "for c in status push; do git $c origin main; done") is NEVER
+    # Cada valor pasa por las reglas de siempre, también el último de la lista.
+    assert bash(policy, f"for f in {repo}/README.md {secret}; do cat $f; done") is NEVER
+    assert bash(policy, f"for f in {repo}/README.md /etc/hosts; do cat $f; done") is ASK
+    assert bash(policy, f"for f in {repo}/README.md; do cat $f; done") is FREE
+    # Las redirecciones del `done` valen para el bucle entero.
+    assert bash(policy, f"for f in a b; do echo $f; done > {repo}/salida.txt") is NEVER
+    assert bash(policy, f"for f in a b; do echo $f; done > {workshop}/salida.txt") is FREE
+    assert bash(policy, "for f in a b; do echo x > $f.txt; done") is ASK
+    # El shell abre esas redirecciones antes de la primera vuelta: valen las variables de
+    # antes del bucle, no las que el bucle va dejando.
+    before = f"d={repo}; for d in {workshop}; do echo x; done > $d/salida.txt"
+    assert bash(policy, before) is NEVER
+    assert bash(policy, f"for d in {workshop}; do echo x; done > $d/salida.txt") is ASK
+    # Una subida no viene nunca acompañada, tampoco dentro de un bucle.
+    push = f"git -C {workshop} push -u origin"
+    assert bash(policy, f"for b in kage/x; do {push} $b; done") is NEVER
+    assert bash(policy, f"t={workshop}; git -C $t push -u origin kage/x") is NEVER
+
+
+def test_loops_that_cannot_be_read_whole_still_ask(policy: Policy, dirs: dict[str, Path]) -> None:
+    for command in (
+        "for f in *.py; do echo $f; done",  # los valores salen de un comodín
+        "for f in $(ls); do echo $f; done",  # o de otro comando
+        'for f in "a b" c; do echo $f; done',  # bash partiría el valor en dos; zsh, no
+        "for f in; do echo x; done",
+        "for f in a b; do echo $f $g; done",  # otra variable, de la que no se sabe nada
+        "for f in a b; do echo $f[1]; done",
+        "for f in a b; do echo $f:t; done",
+        "for f in a b; do echo ${f:-x} ${#f}; done",
+        "for f in a b; do echo $((f+1)); done",
+        "for PATH in /tmp/x; do git status; done",  # cambiaría de dónde salen los programas
+        "for path in /tmp/x; do git status; done",  # en zsh, `path` es `PATH`
+        "for IFS in a; do echo x; done",
+        "for nombre_largo in a b; do echo $nombre_largo; done",
+        "for n in " + " ".join(map(str, range(101))) + "; do echo $n; done",  # demasiadas vueltas
+        "for f in a b; do for g in 1 2; do echo $f$g; done; done",  # anidados
+        "'for' f in a b; do echo $f; done",
+        "for f in a b; do echo $f; 'done'; echo x; done",
+        "for f in a b; echo $f",  # la forma corta de zsh
+        "for f in a b; do echo $f; done; echo $f",  # fuera del bucle ya no se sabe
+        "for f in a b; do $f; done",  # `a` y `b` no son comandos de lectura
+        "while read l; do echo $l; done",
+        f"for d in {dirs['repo']}; do cd $d; ls; done",  # un `cd` dentro
+    ):
+        assert bash(policy, command) is ASK, command
+
+
+def test_a_line_that_takes_too_long_to_read_asks(policy: Policy, monkeypatch) -> None:
+    line = "for n in 1 2 3; do r=$n; echo $r; done"
+    assert bash(policy, line) is FREE
+    monkeypatch.setattr(permissions, "_REREAD_BUDGET", len(line) * 3)
+    assert bash(policy, line) is ASK
+
+
+def test_a_variable_written_in_the_line_is_read_with_its_value(
+    policy: Policy, dirs: dict[str, Path]
+) -> None:
+    repo, readme = dirs["repo"], dirs["repo"] / "README.md"
+    secret = dirs["home"] / ".ssh" / "id_ed25519"
+    for command in (
+        f"F={readme}; awk '/^#/ {{print}}' \"$F\"",
+        f"f={readme}; head -n 3 $f; wc -l ${{f}}",
+        f"d={repo}; cat $d/README.md",
+        f"F={readme} && cat $F",
+        f"d={repo}; cd $d && git log -3",
+        "n=12; gh pr view $n -R acme-inc/api",
+        "repo=acme-inc/api; gh pr view 12 -R $repo; gh pr diff 12 -R ${repo}",
+        'F=a.b.c; echo ${F%%.*} ${F##*.} "${F%.*}" ${F#*.}',
+        "f=uno; f=dos; echo $f",
+    ):
+        assert bash(policy, command) is FREE, command
+    # Lo que la variable nombra pasa por las mismas reglas que si estuviera escrito.
+    assert bash(policy, f"F={secret}; cat $F") is NEVER
+    assert bash(policy, f"d={dirs['root']}/kage; cat $d/profiles/globex/memory/INDEX.md") is NEVER
+    assert bash(policy, "F=/etc/hosts; cat $F") is ASK
+    assert bash(policy, "n=12; gh pr comment $n --body hola") is ASK
+    assert bash(policy, "n=12; gh pr merge $n") is NEVER
+    assert bash(policy, f"d={repo}; rm -rf $d") is NEVER
+    # Partir entre variables un comando que el perfil prohíbe no lo vuelve otro comando.
+    assert bash(policy, "acmectl release v1") is NEVER
+    assert bash(policy, "c=release; acmectl $c v1") is NEVER
+    assert bash(policy, "for c in status release; do acmectl $c v1; done") is NEVER
+    assert bash(policy, "c=status; acmectl $c") is ASK
+
+
+def test_a_variable_whose_value_is_not_known_still_asks(
+    policy: Policy, dirs: dict[str, Path]
+) -> None:
+    readme = dirs["repo"] / "README.md"
+    for command in (
+        "path=/tmp/x; git status",  # en zsh cambia de dónde salen los programas
+        "nombre_largo=x; echo $nombre_largo",
+        f"F=$(echo {readme}); cat $F",  # el valor sale de un comando
+        "F=~/notas.txt; cat $F",
+        "F='a b'; cat $F",
+        "F=*; cat $F",
+        f"true && F={readme}; cat $F",  # puede no ejecutarse
+        f"F={readme} | cat; cat $F",  # se queda en otro proceso
+        f"F={readme} & cat $F",
+        f"F={readme} && true & cat $F",  # la lista entera va a segundo plano
+        f"F={readme} || true & cat $F",
+        f"F={readme} G=x; cat $F",  # dos a la vez: la segunda podría depender de la primera
+        f"'F={readme}'; cat $F",  # entre comillas no es una asignación
+        f"F={readme}; F+=x; cat $F",
+        f"F={readme}; read F; cat $F",
+        f"F={readme}; cat $F[1]",
+        f"F={readme}; cat $FF",
+        f"F={readme}; cat ${{F:-otro}}",
+        f"F={readme}; bash -c 'cat $F'",  # el otro shell no la conoce
+        f"F={readme}; eval cat $F",
+    ):
+        assert bash(policy, command) is ASK, command
+
+
+def test_a_variable_already_in_the_environment_is_not_redefined(
+    policy: Policy, dirs: dict[str, Path], monkeypatch
+) -> None:
+    """Darle otro valor se lo cambiaría a todo lo que el shell lance después."""
+    readme = dirs["repo"] / "README.md"
+    monkeypatch.delenv("F", raising=False)
+    monkeypatch.delenv("n", raising=False)
+    assert bash(policy, f"F={readme}; cat $F") is FREE
+    assert bash(policy, "for n in 1 2; do gh pr view $n; done") is FREE
+    monkeypatch.setenv("F", "otro")
+    monkeypatch.setenv("n", "otro")
+    assert bash(policy, f"F={readme}; cat $F") is ASK
+    assert bash(policy, "for n in 1 2; do gh pr view $n; done") is ASK

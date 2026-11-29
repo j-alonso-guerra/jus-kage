@@ -147,6 +147,17 @@ Detalles que sostienen la regla:
   de siempre), un `cd` que puede no ejecutarse (`algo && cd carpeta; …`) y las opciones con
   las que un lector escribe o lanza un programa (`sort -o`, `git grep -O<programa>`,
   `git log --output=…`), también abreviadas o con el valor pegado.
+- Una variable con el valor a la vista se lee con el valor puesto. `F=ruta; cat "$F"` es
+  `cat ruta`, y un bucle `for n in 12 15; do gh pr view $n; done` se mira vuelta por
+  vuelta. Lo que corre conserva su nivel: leer es libre, comentar pide aprobación y
+  fusionar no se hace, también dentro de un bucle o detrás de una variable. Vale para
+  nombres cortos (hasta tres letras o cifras, y unos pocos corrientes como `repo` o `file`)
+  que no estén ya en el entorno, y para valores sin espacios ni comodines. Lo demás sigue
+  pidiendo aprobación: un valor que sale de otro comando, `PATH`, `IFS` y compañía, un
+  bucle `while`, un `if`, o un `for` dentro de otro.
+- Lo que un comando cambia del shell (la carpeta con `cd`, una variable) solo cuenta si es
+  seguro que vale para lo que sigue. En `cd carpeta && algo & otro`, bash manda la lista
+  entera a segundo plano y zsh solo el final: no se adivina, pide aprobación.
 - `gh` y `git ls-remote` solo hablan con GitHub y con los remotos del repo. Hacia otra
   dirección no son una consulta: son una salida a internet, y no se ejecutan.
 - Lo que está en `permissions.allow` del perfil es de nivel libre y **no** pregunta: no

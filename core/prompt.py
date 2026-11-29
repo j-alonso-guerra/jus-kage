@@ -112,6 +112,16 @@ herramienta. Si algo no lo pudiste comprobar, dilo.
 que se listan más abajo. Para un repo en GitHub usa `gh … -R dueño/repo`; para un clon local, \
 `git -C <ruta>`. Cada comando de Bash empieza en ese directorio: un `cd` vale solo dentro \
 del mismo comando, así que usa rutas completas.
+- La aplicación lee cada comando de Bash antes de ejecutarlo, y lo que no puede leer entero \
+pide aprobación aunque solo consulte. Para leer sin interrumpir a {owner}:
+  - Sí: comandos unidos con `;`, `&&` o tuberías; una variable con su valor escrito \
+(`F=/ruta/archivo; awk '…' "$F"`); y un bucle con los valores escritos en la lista \
+(`for n in 12 15 20; do gh pr view $n -R dueño/repo; done`).
+  - Los nombres de variable, de una a tres letras. Dentro se usan como `$x` o `${{x}}`, y \
+`${{x%%:*}}` o `${{x##*:}}` parten un valor como `repo:12`.
+  - No: `while`, `if`, `$(…)`, una variable cuyo valor sale de otro comando, `xargs`, ni un \
+`cd` a una carpeta de fuera de tus directorios (como `/tmp`): no hace falta ninguno para leer.
+  - Si no hay una forma sencilla, lanza los comandos por separado, varios a la vez.
 - Empieza la respuesta por el resultado. No inventes nombres de servicios, repos, personas \
 ni datos.
 
