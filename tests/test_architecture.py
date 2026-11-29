@@ -11,6 +11,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CORE = REPO_ROOT / "core"
 ENGINE_PACKAGE = "claude_agent_sdk"
+SLACK_PACKAGES = {"slack_bolt", "slack_sdk"}
+SLACK_INTERFACE = REPO_ROOT / "interfaces" / "slack_app.py"
 # Código que no pertenece a ninguna empresa. Las skills tampoco: piden servidores por etiqueta.
 NEUTRAL_DIRS = ("core", "interfaces", "skills", "evals", "scripts")
 # Perfiles que no son de una empresa.
@@ -84,6 +86,18 @@ def test_only_agent_module_imports_the_engine(path: Path) -> None:
         assert uses_engine, "core/agent.py debería ser el adaptador del motor"
     else:
         assert not uses_engine, f"{path.relative_to(REPO_ROOT)} importa el motor directamente"
+
+
+@pytest.mark.parametrize(
+    "path", python_files("core", "interfaces", "evals", "scripts"), ids=lambda path: path.name
+)
+def test_only_the_slack_interface_imports_slack(path: Path) -> None:
+    """El núcleo no sabe de Slack: una interfaz se puede quitar sin tocarlo."""
+    uses_slack = any(module.split(".")[0] in SLACK_PACKAGES for module in imported_modules(path))
+    if path == SLACK_INTERFACE:
+        assert uses_slack, "interfaces/slack_app.py debería ser la interfaz de Slack"
+    else:
+        assert not uses_slack, f"{path.relative_to(REPO_ROOT)} importa Slack directamente"
 
 
 def test_engine_name_does_not_leak_as_text() -> None:

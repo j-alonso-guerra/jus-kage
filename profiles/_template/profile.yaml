@@ -66,3 +66,8 @@ skills: {}
 #  revisar-pr:
 #    model: claude-opus-5-5
 #    mcp: [tareas]
+
+# Slack (opcional). Los tokens van en .env; aquí, quién puede dar órdenes.
+slack:
+  allowed_users: []       # IDs de miembro (U012AB3CD). Vacío: nadie.
+  # max_jobs: 2           # trabajos a la vez entre todos los hilos

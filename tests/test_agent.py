@@ -362,6 +362,39 @@ async def test_interrupt_reaches_the_engine(acme, layout, settings, engine) -> N
     assert engine.connections[0].interrupted
 
 
+async def test_interrupt_before_the_engine_starts_sends_nothing(
+    acme, layout, settings, engine
+) -> None:
+    job = Job(make_request(acme, layout, settings), "s")
+    await job.interrupt()
+    events = await collect(job)
+    assert engine.connections == []  # ni siquiera se lanza el motor
+    assert (events[-1].status, events[-1].ok) == ("interrupted", False)
+    assert SessionStore(acme.state_dir, acme.name).get("s") is None
+    assert Journal(acme.state_dir, acme.name).read()[-1]["status"] == "interrupted"
+
+
+async def test_interrupt_while_the_engine_starts_does_not_send_the_order(
+    acme, layout, settings, monkeypatch
+) -> None:
+    connections = []
+
+    class SlowStart(fakes.FakeClient):
+        async def __aenter__(self):
+            await job.interrupt()  # la persona cancela mientras el motor todavía conecta
+            return self
+
+    def start(options=None):
+        connections.append(SlowStart(fakes.FakeEngine(), options))
+        return connections[-1]
+
+    monkeypatch.setattr(agent, "ClaudeSDKClient", start)
+    job = Job(make_request(acme, layout, settings), "s")
+    events = await collect(job)
+    assert connections[0].prompt is None and not connections[0].interrupted
+    assert events[-1].status == "interrupted"
+
+
 def test_gate_is_read_only_by_default(acme, layout, settings) -> None:
     job = Job(make_request(acme, layout, settings), "s")
     assert job.request.approver is read_only_approver

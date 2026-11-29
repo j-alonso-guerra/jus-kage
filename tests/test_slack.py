@@ -1,0 +1,766 @@
+"""Slack: qué mensajes se atienden, un hilo por sesión y un trabajo a la vez por hilo."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+
+import pytest
+from slack_bolt.async_app import AsyncApp
+from slack_bolt.authorization import AuthorizeResult
+from slack_bolt.request.async_request import AsyncBoltRequest
+from slack_sdk.errors import SlackApiError
+
+import core.agent as agent
+from core.config import Layout, Settings
+from core.journal import Journal
+from core.profile import ProfileError, load_profile
+from core.sessions import SessionStore
+from core.skills import load_skills
+from interfaces import cli, slack_app
+from interfaces.slack_app import SlackBot, clean_text, parse_event, split_markdown, to_mrkdwn
+
+from . import fakes
+
+BOT = "UBOT"
+ANA = "U0ANA"
+
+
+class FakeSlack:
+    """Un cliente de Slack que solo anota lo que se le pide publicar."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.reject_blocks = False
+        self.fail_next: Exception | None = None
+
+    async def _call(self, method: str, kwargs: dict) -> dict:
+        if self.fail_next is not None:
+            error, self.fail_next = self.fail_next, None
+            raise error
+        if self.reject_blocks and kwargs.get("blocks"):
+            raise SlackApiError("invalid_blocks", {"ok": False, "error": "invalid_blocks"})
+        self.calls.append((method, kwargs))
+        return {"ok": True, "ts": f"900.{len(self.calls):06d}"}
+
+    async def chat_postMessage(self, **kwargs) -> dict:
+        return await self._call("post", kwargs)
+
+    async def chat_update(self, **kwargs) -> dict:
+        return await self._call("update", kwargs)
+
+    async def chat_postEphemeral(self, **kwargs) -> dict:
+        return await self._call("ephemeral", kwargs)
+
+    def texts(self, method: str | None = None) -> list[str]:
+        return [kw.get("text", "") for name, kw in self.calls if method in (None, name)]
+
+
+def allow(layout: Layout, *users: str, extra: str = "") -> None:
+    path = layout.profile_dir("acme") / "profile.yaml"
+    listed = ", ".join(users)
+    path.write_text(path.read_text() + f"slack:\n  allowed_users: [{listed}]\n{extra}")
+
+
+def make_bot(layout: Layout, settings: Settings, client: FakeSlack) -> SlackBot:
+    return SlackBot(
+        layout=layout,
+        settings=settings,
+        profile=load_profile("acme", layout),
+        skills=load_skills(layout.skills_dir),
+        client=client,
+        bot_user_id=BOT,
+        progress_interval=0,
+    )
+
+
+def mention(text: str, ts: str = "100.1", thread_ts: str | None = None, user: str = ANA) -> dict:
+    event = {
+        "type": "app_mention",
+        "user": user,
+        "text": f"<@{BOT}> {text}",
+        "ts": ts,
+        "channel": "C1",
+    }
+    if thread_ts:
+        event["thread_ts"] = thread_ts
+    return event
+
+
+def direct(text: str, ts: str = "200.1", thread_ts: str | None = None, user: str = ANA) -> dict:
+    event = {
+        "type": "message",
+        "channel_type": "im",
+        "user": user,
+        "text": text,
+        "ts": ts,
+        "channel": "D1",
+    }
+    if thread_ts:
+        event["thread_ts"] = thread_ts
+    return event
+
+
+@pytest.fixture
+def engine(monkeypatch) -> fakes.FakeEngine:
+    fake = fakes.FakeEngine()
+    monkeypatch.setattr(agent, "ClaudeSDKClient", fake)
+    return fake
+
+
+@pytest.fixture
+def slack() -> FakeSlack:
+    return FakeSlack()
+
+
+@pytest.fixture
+def bot(layout, settings, slack) -> SlackBot:
+    allow(layout, ANA)
+    return make_bot(layout, settings, slack)
+
+
+def simple(text: str = "hola", **kwargs) -> list:
+    return [fakes.init(), fakes.says(text), fakes.done(text, **kwargs)]
+
+
+# --------------------------------------------------------------------------- texto
+
+
+def test_clean_text_undoes_slack_formatting() -> None:
+    raw = (
+        f"<@{BOT}> revisa <https://github.com/acme-inc/api/pull/7> con <@U0LUIS> en "
+        "<#C123|general>, <http://ejemplo.com|ejemplo.com> y <mailto:a@b.co|a@b.co> "
+        "si a &lt; b &amp;&amp; c &gt; d <!here>"
+    )
+    assert clean_text(raw, BOT) == (
+        "revisa https://github.com/acme-inc/api/pull/7 con @U0LUIS en #general, "
+        "ejemplo.com y a@b.co si a < b && c > d @here"
+    )
+
+
+def test_clean_text_keeps_file_names_that_slack_turned_into_links() -> None:
+    raw = "revisa <http://main.py|main.py> y <http://README.md|README.md>"
+    assert clean_text(raw, BOT) == "revisa main.py y README.md"
+    # Un enlace con otro texto sigue siendo la dirección: es lo que hay que abrir.
+    assert clean_text("mira <https://x.io/pull/7|el PR>", BOT) == "mira https://x.io/pull/7"
+
+
+def test_only_mentions_and_direct_messages_are_parsed() -> None:
+    assert parse_event(mention("hola"), BOT).text == "hola"
+    reply = parse_event(direct("sigue", ts="5.2", thread_ts="5.1"), BOT)
+    assert (reply.thread_ts, reply.is_dm, reply.channel) == ("5.1", True, "D1")
+    assert parse_event(direct("hola"), BOT).thread_ts == "200.1"
+
+    broadcast = {**direct("sigue", ts="5.3", thread_ts="5.1"), "subtype": "thread_broadcast"}
+    assert parse_event(broadcast, BOT).thread_ts == "5.1"
+
+    in_channel = {**direct("hola"), "channel_type": "channel"}
+    edited = {**direct("hola"), "subtype": "message_changed"}
+    from_bot = {**direct("hola"), "bot_id": "B9"}
+    own = direct("hola", user=BOT)
+    for ignored in (in_channel, edited, from_bot, own, {"type": "reaction_added"}):
+        assert parse_event(ignored, BOT) is None
+
+
+def test_mrkdwn_fallback() -> None:
+    text = (
+        "## Veredicto\n\n**Aprobar** con [el PR](https://x.io/7).\n- a < b\n```py\nx = a > b\n```"  # noqa: E501
+    )
+    assert to_mrkdwn(text) == (
+        "*Veredicto*\n\n*Aprobar* con <https://x.io/7|el PR>.\n• a &lt; b\n```\nx = a &gt; b\n```"
+    )
+
+
+def test_mrkdwn_fallback_leaves_code_alone() -> None:
+    assert to_mrkdwn("edita `core/__init__.py` y **listo**") == "edita `core/__init__.py` y *listo*"
+    assert to_mrkdwn("la variable a__b__c no cambia") == "la variable a__b__c no cambia"
+    assert to_mrkdwn("esto va en __negrita__.") == "esto va en *negrita*."
+
+
+def test_split_never_leaves_an_empty_code_block() -> None:
+    fence = "`" * 3
+    # El corte cae justo en la línea que cierra el bloque.
+    text = (
+        f"Intro larga para llenar\n\n{fence}python\n" + "x = 1\n" * 9 + f"{fence}\n\nFin del texto"
+    )
+    for limit in range(40, 120):
+        chunks = split_markdown(text, limit)
+        assert all(len(chunk) <= limit for chunk in chunks), limit
+        assert all(chunk.count(fence) % 2 == 0 for chunk in chunks), limit
+        assert not any(f"{fence}python\n{fence}" in chunk for chunk in chunks), limit
+    # Una línea más larga que un mensaje, dentro de un bloque.
+    chunks = split_markdown(f"{fence}json\n" + "y" * 500 + f"\n{fence}", 100)
+    assert all(len(chunk) <= 100 for chunk in chunks)
+    assert all("y" in chunk and chunk.startswith(f"{fence}json") for chunk in chunks)
+    assert sum(chunk.count("y") for chunk in chunks) == 500
+    # Un bloque que el texto dejó sin cerrar se cierra.
+    assert split_markdown(f"hola\n{fence}\n" + "z\n" * 30, 40)[-1].endswith(fence)
+
+
+def test_long_answers_are_split_without_breaking_code_blocks() -> None:
+    assert split_markdown("corto", 100) == ["corto"]
+    code = "\n".join(f"linea {number}" for number in range(40))
+    chunks = split_markdown(f"Intro\n\n```python\n{code}\n```\n\nFin", 120)
+    assert len(chunks) > 2 and all(len(chunk) <= 120 for chunk in chunks)
+    assert all(chunk.count("```") % 2 == 0 for chunk in chunks)
+    assert chunks[1].startswith("```python")
+    lines = [line for chunk in chunks for line in chunk.split("\n") if line.startswith("linea")]
+    assert lines == code.split("\n")
+    assert all(len(chunk) <= 50 for chunk in split_markdown("x" * 400, 50))
+
+
+# ----------------------------------------------------------------------------- bot
+
+
+async def test_mention_runs_a_job_and_answers_in_the_thread(bot, slack, engine, layout) -> None:
+    engine.scripts.append(
+        [
+            fakes.init(),
+            fakes.calls("t1", "Bash", {"command": "gh pr view 7 -R acme-inc/api"}),
+            fakes.returns("t1", "ok"),
+            fakes.says("**Veredicto:** aprobar."),
+            fakes.done("**Veredicto:** aprobar.", cost=0.31),
+        ]
+    )
+    await bot.handle(mention("revisa el PR <https://github.com/acme-inc/api/pull/7>"))
+    await bot.drain()
+
+    connection = engine.connections[0]
+    assert '<skill nombre="revisar-pr">' in connection.prompt
+    assert 'interfaz="slack"' in connection.prompt
+    assert connection.prompt.rstrip().endswith(
+        "revisa el PR https://github.com/acme-inc/api/pull/7"
+    )
+
+    (first, posted), (_, progress), (last, answer) = slack.calls
+    assert first == "post" and posted["thread_ts"] == "100.1" and "Trabajando" in posted["text"]
+    assert progress["text"] == "⏳ Trabajando… · 1 paso"
+    assert last == "update" and answer["ts"] == "900.000001"
+    assert answer["blocks"] == [{"type": "markdown", "text": "**Veredicto:** aprobar."}]
+    # Ni comandos, ni rutas, ni costo, ni modelo: eso no se publica en Slack.
+    published = " ".join(str(kw) for _, kw in slack.calls)
+    for private in ("gh pr view", "acme-inc", "US$", "turnos", "modelo-real", "revisar-pr"):
+        assert private not in published
+    assert answer["text"] == "*Veredicto:* aprobar."
+
+    state = layout.profile_dir("acme") / "state"
+    session = SessionStore(state, "acme").get("slack:C1:100.1")
+    assert (session.session_id, session.origin) == ("sid-1", "slack")
+    events = {entry["event"]: entry for entry in Journal(state, "acme").read()}
+    assert events["job_start"]["interface"] == "slack"
+    assert (events["slack_message"]["user"], events["slack_message"]["channel"]) == (ANA, "C1")
+
+
+async def test_a_thread_resumes_its_session_after_a_restart(
+    layout, settings, slack, engine
+) -> None:
+    allow(layout, ANA)
+    engine.scripts += [simple("uno"), simple("dos"), simple("tres", session_id="sid-2")]
+
+    await (first := make_bot(layout, settings, slack)).handle(direct("empieza", ts="200.1"))
+    await first.drain()
+    # Al día siguiente: otro proceso, misma carpeta de estado.
+    restarted = make_bot(layout, settings, slack)
+    await restarted.handle(direct("sigue", ts="300.5", thread_ts="200.1"))
+    await restarted.drain()
+    await restarted.handle(direct("otro tema", ts="400.1"))
+    await restarted.drain()
+
+    one, two, three = engine.connections
+    assert (one.options.resume, two.options.resume, three.options.resume) == (None, "sid-1", None)
+    store = SessionStore(layout.profile_dir("acme") / "state", "acme")
+    assert store.get("slack:D1:200.1").jobs == 2
+    assert store.get("slack:D1:400.1").session_id == "sid-2"
+    assert all(kw.get("thread_ts", "200.1") in ("200.1", "400.1") for _, kw in slack.calls)
+
+
+async def test_users_outside_the_list_are_ignored(bot, slack, engine) -> None:
+    await bot.handle(mention("hola", ts="1.1", user="U0EVA"))
+    await bot.handle(mention("hola otra vez", ts="1.2", user="U0EVA"))
+    await bot.handle(direct("hola", ts="1.3", user="U0LUIS"))
+    await bot.drain()
+    assert engine.connections == []
+    (kind, notice), (other, to_dm) = slack.calls  # un solo aviso por persona
+    assert kind == "ephemeral" and notice["user"] == "U0EVA" and "U0EVA" in notice["text"]
+    # Slack no muestra un efímero en un hilo que no existe: va al canal, sin hilo.
+    assert "thread_ts" not in notice
+    assert other == "post" and to_dm["channel"] == "D1"
+
+    await bot.handle(mention("y aquí", ts="9.2", thread_ts="9.1", user="U0PAZ"))
+    assert slack.calls[-1][0] == "ephemeral" and slack.calls[-1][1]["thread_ts"] == "9.1"
+
+
+async def test_the_notice_is_retried_when_it_could_not_be_delivered(bot, slack) -> None:
+    slack.fail_next = SlackApiError("user_not_in_channel", {"error": "user_not_in_channel"})
+    await bot.handle(mention("hola", ts="1.1", user="U0EVA"))
+    assert slack.calls == []
+    await bot.handle(mention("hola", ts="1.2", user="U0EVA"))
+    await bot.handle(mention("hola", ts="1.3", user="U0EVA"))
+    assert [kind for kind, _ in slack.calls] == ["ephemeral"]
+
+
+async def test_nobody_is_allowed_by_default(layout, settings, slack, engine) -> None:
+    quiet = make_bot(layout, settings, slack)
+    await quiet.handle(direct("hola"))
+    await quiet.drain()
+    assert engine.connections == []
+
+
+async def test_one_job_at_a_time_per_thread_and_cancel(bot, slack, engine) -> None:
+    gate = asyncio.Event()
+    engine.scripts.append(
+        [fakes.init(), gate, fakes.done(None, subtype="error_during_execution", is_error=True)]
+    )
+    engine.scripts.append(simple("otro hilo"))
+
+    await bot.handle(mention("trabajo largo", ts="10.1"))
+    await asyncio.sleep(0.01)
+    await bot.handle(mention("y además esto", ts="10.2", thread_ts="10.1"))
+    assert len(engine.connections) == 1 and "Sigo con el trabajo anterior" in slack.texts()[-1]
+
+    # Otro hilo no espera al primero.
+    await bot.handle(mention("algo corto", ts="20.1"))
+    await asyncio.sleep(0.01)
+    assert len(engine.connections) == 2 and bot.busy == 1
+
+    await bot.handle(mention("cancelar", ts="10.3", thread_ts="10.1"))
+    assert engine.connections[0].interrupted and slack.texts()[-1] == "Interrumpiendo…"
+    gate.set()
+    await bot.drain()
+    assert bot.busy == 0
+    final = [kw for name, kw in slack.calls if name == "update" and kw["ts"] == "900.000001"][-1]
+    assert "Trabajo interrumpido" in final["blocks"][0]["text"]
+
+    await bot.handle(mention("cancelar", ts="10.4", thread_ts="10.1"))
+    assert "No hay ningún trabajo en curso" in slack.texts()[-1]
+
+
+async def test_jobs_wait_for_a_free_slot(layout, settings, slack, engine) -> None:
+    allow(layout, ANA, extra="  max_jobs: 1\n")
+    bot = make_bot(layout, settings, slack)
+    gate = asyncio.Event()
+    engine.scripts += [[fakes.init(), gate, fakes.says("a"), fakes.done("a")], simple("b")]
+    await bot.handle(mention("primero", ts="1.1"))
+    await asyncio.sleep(0.01)
+    await bot.handle(mention("segundo", ts="2.1"))
+    await bot.handle(mention("tercero", ts="3.1"))
+    await asyncio.sleep(0.01)
+    assert len(engine.connections) == 1 and "En cola" in slack.texts("post")[1]
+    await bot.handle(mention("cancelar", ts="3.2", thread_ts="3.1"))
+    gate.set()
+    await bot.drain()
+    assert len(engine.connections) == 2
+    assert "Cancelado antes de empezar." in slack.texts("update")
+
+
+async def test_two_orders_at_once_never_both_claim_the_only_slot(
+    layout, settings, slack, engine
+) -> None:
+    allow(layout, ANA, extra="  max_jobs: 1\n")
+    bot = make_bot(layout, settings, slack)
+    gate = asyncio.Event()
+    engine.scripts += [[fakes.init(), gate, fakes.says("a"), fakes.done("a")], simple("b")]
+    await bot.handle(mention("primero", ts="1.1"))
+    await bot.handle(mention("segundo", ts="2.1"))  # llega antes de que el primero arranque
+    await asyncio.sleep(0.01)
+    assert sorted(slack.texts("post")) == ["⏳ En cola…", "⏳ Trabajando…"]
+    gate.set()
+    await bot.drain()
+    assert "⏳ Trabajando…" in slack.texts("update")  # al segundo le llegó su turno
+
+
+async def test_cancelling_before_the_engine_starts_does_not_promise_a_session(
+    bot, slack, engine, monkeypatch
+) -> None:
+    class SlowStart(fakes.FakeClient):
+        async def __aenter__(self):
+            await bot.handle(direct("cancelar", ts="200.2", thread_ts="200.1"))
+            return self
+
+    monkeypatch.setattr(agent, "ClaudeSDKClient", lambda options=None: SlowStart(engine, options))
+    await bot.handle(direct("revisa el PR 7"))
+    await bot.drain()
+    final = slack.calls[-1][1]["blocks"][0]["text"]
+    assert "Cancelado antes de empezar" in final and "sesión quedó guardada" not in final
+
+
+async def test_duplicated_events_and_empty_messages(bot, slack, engine) -> None:
+    engine.scripts.append(simple())
+    await bot.handle(mention("hola", ts="7.1"))
+    await bot.handle(mention("hola", ts="7.1"))  # Slack reenvía el mismo evento
+    await bot.handle(mention("", ts="7.2"))
+    await bot.drain()
+    assert len(engine.connections) == 1
+    assert "Dime qué necesitas" in " ".join(slack.texts("post"))
+
+
+async def test_failed_job_explains_how_to_continue(bot, slack, engine) -> None:
+    engine.scripts.append(
+        [
+            fakes.init(),
+            fakes.says("Iba por la mitad."),
+            fakes.done(None, subtype="error_max_turns", is_error=True, errors=["tope"]),
+        ]
+    )
+    await bot.handle(direct("algo largo"))
+    await bot.drain()
+    text = slack.calls[-1][1]["blocks"][0]["text"]
+    assert text.startswith("Iba por la mitad.") and "tope de 25 turnos" in text
+
+
+async def test_falls_back_to_plain_text_when_slack_rejects_the_block(bot, slack, engine) -> None:
+    engine.scripts.append(simple("**Listo** & <ok>"))
+    slack.reject_blocks = True
+    await bot.handle(direct("hola"))
+    await bot.drain()
+    kind, final = slack.calls[-1]
+    assert kind == "update" and "blocks" not in final
+    assert final["text"] == "*Listo* &amp; &lt;ok&gt;"
+
+
+async def test_a_failed_progress_update_does_not_abort_the_job(bot, slack, engine) -> None:
+    engine.scripts.append(
+        [
+            fakes.init(),
+            fakes.calls("t1", "Bash", {"command": "gh pr view 7"}),
+            fakes.returns("t1", "ok"),
+            fakes.says("Listo."),
+            fakes.done("Listo."),
+        ]
+    )
+    original = slack.chat_update
+
+    async def flaky(**kwargs) -> dict:
+        if "Trabajando" in kwargs.get("text", ""):
+            raise ConnectionResetError("se cortó la conexión")
+        return await original(**kwargs)
+
+    slack.chat_update = flaky
+    await bot.handle(direct("hola"))
+    await bot.drain()
+    assert slack.calls[-1][1]["blocks"] == [{"type": "markdown", "text": "Listo."}]
+
+
+async def test_long_answers_use_several_messages(bot, slack, engine, monkeypatch) -> None:
+    monkeypatch.setattr(slack_app.split_markdown, "__defaults__", (90,))
+    answer = "\n\n".join(f"Párrafo número {number} de la respuesta." for number in range(4))
+    engine.scripts.append(simple(answer))
+    await bot.handle(direct("hola"))
+    await bot.drain()
+    sent = [(name, kw) for name, kw in slack.calls if kw.get("blocks")]
+    assert [name for name, _ in sent] == ["update", "post"]
+    assert [len(kw["blocks"]) for _, kw in sent] == [1, 1]
+    assert sent[1][1]["thread_ts"] == "200.1"
+    assert "\n\n".join(kw["blocks"][0]["text"].strip() for _, kw in sent) == answer
+
+
+async def test_a_published_answer_is_never_replaced_by_an_error(
+    bot, slack, engine, monkeypatch
+) -> None:
+    monkeypatch.setattr(slack_app.split_markdown, "__defaults__", (90,))
+    answer = "\n\n".join(f"Párrafo número {number} de la respuesta." for number in range(4))
+    engine.scripts.append(simple(answer))
+    original = slack.chat_postMessage
+
+    async def flaky(**kwargs) -> dict:
+        if kwargs.get("blocks"):
+            raise ConnectionResetError("se cortó")
+        return await original(**kwargs)
+
+    slack.chat_postMessage = flaky
+    await bot.handle(direct("hola"))
+    await bot.drain()
+    first = [kw for kind, kw in slack.calls if kind == "update" and kw.get("blocks")]
+    assert len(first) == 1 and first[0]["blocks"][0]["text"].startswith("Párrafo número 0")
+    assert "No pude enviar el resto" in slack.texts("post")[-1]
+    assert not any("Error interno" in text for text in slack.texts())
+
+
+async def test_an_answer_that_cannot_be_published_says_so(bot, slack, engine) -> None:
+    engine.scripts.append(simple("Listo."))
+    original = slack.chat_update
+
+    async def broken(**kwargs) -> dict:
+        if kwargs.get("blocks") or kwargs.get("text") == "Listo.":
+            raise ConnectionResetError("se cortó")
+        return await original(**kwargs)
+
+    slack.chat_update = broken
+    await bot.handle(direct("hola"))
+    await bot.drain()
+    assert "No pude publicar la respuesta" in slack.texts("update")[-1]
+
+
+async def test_shutdown_stops_intake_and_tells_unfinished_threads(bot, slack, engine) -> None:
+    gates = [asyncio.Event(), asyncio.Event()]
+    engine.scripts += [[fakes.init(), gate, fakes.done("x")] for gate in gates]
+    await bot.handle(mention("uno", ts="1.1"))
+    await bot.handle(mention("dos", ts="2.1"))
+    await asyncio.sleep(0.01)
+    assert bot.busy == 2
+
+    closing = asyncio.create_task(bot.shutdown(timeout=0.05, grace=1))
+    await asyncio.sleep(0.01)
+    await bot.handle(mention("tres", ts="3.1"))  # llega con Kage cerrándose
+    await closing
+    assert len(engine.connections) == 2 and bot.busy == 0
+    assert all(connection.interrupted for connection in engine.connections)
+    unfinished = [
+        text for text in slack.texts("update") if "Kage se cerró antes de terminar" in text
+    ]
+    assert len(unfinished) == 2
+
+
+async def test_drain_returns_when_the_work_already_finished(bot) -> None:
+    async def nothing() -> None:
+        return None
+
+    task = asyncio.create_task(nothing())
+    bot._tasks.add(task)
+    task.add_done_callback(bot._tasks.discard)
+    await asyncio.sleep(0)  # la tarea termina; su salida de `_tasks` todavía está en cola
+    await asyncio.wait_for(bot.drain(), timeout=1)
+    assert not bot._tasks
+
+
+async def test_a_broken_job_reports_and_frees_the_thread(bot, slack, engine, monkeypatch) -> None:
+    def boom(*args, **kwargs):
+        raise RuntimeError("disco lleno")
+
+    monkeypatch.setattr(slack_app, "Job", boom)
+    await bot.handle(direct("hola"))
+    await bot.drain()
+    last = slack.texts("update")[-1]
+    assert "Error interno" in last and "disco lleno" not in last and bot.busy == 0
+
+
+async def test_bolt_delivers_mentions_and_direct_messages(bot, slack, engine) -> None:
+    async def authorize(**kwargs) -> AuthorizeResult:
+        return AuthorizeResult(
+            enterprise_id=None, team_id="T1", bot_user_id=BOT, bot_id="B1", bot_token="xoxb-x"
+        )
+
+    app = AsyncApp(authorize=authorize, signing_secret="no-se-usa")
+    slack_app.register(app, bot)
+    engine.scripts += [simple("uno"), simple("dos")]
+    own = {**direct("eco", ts="3.1", user=BOT), "bot_id": "B1"}
+    for number, event in enumerate((mention("hola", ts="1.1"), direct("hola", ts="2.1"), own)):
+        body = {
+            "type": "event_callback",
+            "team_id": "T1",
+            "api_app_id": "A1",
+            "event_id": f"Ev{number}",
+            "event": event,
+            "authorizations": [{"team_id": "T1", "user_id": BOT, "is_bot": True}],
+        }
+        response = await app.async_dispatch(AsyncBoltRequest(body=body, mode="socket_mode"))
+        assert response.status == 200
+    await asyncio.sleep(0.05)
+    await bot.drain()
+    assert len(engine.connections) == 2
+
+
+# -------------------------------------------------------------------- configuración
+
+
+def test_allowed_users_must_be_member_ids(layout) -> None:
+    allow(layout, "U0ANA", "W0LUIS")
+    assert load_profile("acme", layout).config.slack.allowed_users == ("U0ANA", "W0LUIS")
+    assert load_profile("globex", layout).config.slack.allowed_users == ()
+    path = layout.profile_dir("globex") / "profile.yaml"
+    path.write_text(path.read_text() + "slack:\n  allowed_users: ['@ana']\n")
+    with pytest.raises(ProfileError, match="ID de miembro"):
+        load_profile("globex", layout)
+
+
+def env(layout: Layout, text: str) -> None:
+    path = layout.profile_dir("acme") / ".env"
+    path.write_text(path.read_text() + text)
+
+
+def test_tokens_come_from_the_profile_env(layout, monkeypatch) -> None:
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("SLACK_APP_TOKEN", raising=False)
+    with pytest.raises(slack_app.SlackError, match="falta SLACK_BOT_TOKEN.*falta SLACK_APP_TOKEN"):
+        slack_app.load_tokens(load_profile("acme", layout))
+    env(layout, "SLACK_BOT_TOKEN=xapp-cruzado\nSLACK_APP_TOKEN=xapp-1-bien\n")
+    with pytest.raises(slack_app.SlackError, match="SLACK_BOT_TOKEN debería empezar con `xoxb-`"):
+        slack_app.load_tokens(load_profile("acme", layout))
+
+
+class FakeResponse(dict):
+    headers = {"x-oauth-scopes": "chat:write,im:history,users:read"}
+
+
+class FakeWeb:
+    def __init__(self, token: str) -> None:
+        self.token = token
+
+    async def auth_test(self) -> FakeResponse:
+        return FakeResponse(ok=True, user="kage", team="Acme", user_id=BOT)
+
+    async def apps_connections_open(self, *, app_token: str) -> dict:
+        if app_token.endswith("malo"):
+            raise SlackApiError("invalid_auth", {"ok": False, "error": "invalid_auth"})
+        return {"ok": True, "url": "wss://x"}
+
+
+async def test_diagnose_reports_what_is_missing(layout, monkeypatch) -> None:
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("SLACK_APP_TOKEN", raising=False)
+    env(layout, "SLACK_BOT_TOKEN=xoxb-bien\nSLACK_APP_TOKEN=xapp-malo\n")
+    checks = await slack_app.diagnose(load_profile("acme", layout), FakeWeb)
+    assert [check.ok for check in checks] == [True, False, False, False]
+    assert "@kage en Acme" in checks[0].text
+    assert "faltan permisos del bot: app_mentions:read." in checks[1].text
+    assert "Slack lo rechazó (invalid_auth)" in checks[2].text
+    assert "connections:write" in checks[2].text and "allowed_users está vacío" in checks[3].text
+
+    allow(layout, ANA)
+    env(layout, "SLACK_APP_TOKEN=xapp-bien\n")
+    monkeypatch.setattr(
+        FakeResponse, "headers", {"x-oauth-scopes": "app_mentions:read,chat:write,im:history"}
+    )
+    checks = await slack_app.diagnose(load_profile("acme", layout), FakeWeb)
+    assert all(check.ok for check in checks) and len(checks) == 4
+
+
+def test_cli_check_without_tokens(layout, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("KAGE_HOME", str(layout.home))
+    monkeypatch.delenv("KAGE_PROFILE", raising=False)
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("SLACK_APP_TOKEN", raising=False)
+    assert cli.main(["slack", "--probar"]) == 1
+    out = capsys.readouterr().out
+    assert "✗" in out and "falta SLACK_BOT_TOKEN" in out
+    assert cli.main(["slack"]) == 2
+    assert "falta SLACK_APP_TOKEN" in capsys.readouterr().err
+
+
+async def test_diagnose_tells_a_network_failure_from_a_rejected_token(layout, monkeypatch) -> None:
+    class Offline(FakeWeb):
+        async def auth_test(self) -> FakeResponse:
+            raise ConnectionRefusedError("sin red")
+
+        async def apps_connections_open(self, *, app_token: str) -> dict:
+            raise TimeoutError
+
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("SLACK_APP_TOKEN", raising=False)
+    env(layout, "SLACK_BOT_TOKEN=xoxb-bien\nSLACK_APP_TOKEN=xapp-bien\n")
+    checks = await slack_app.diagnose(load_profile("acme", layout), Offline)
+    assert not checks[0].ok and "no se pudo conectar con Slack" in checks[0].text
+    assert "rechazó" not in checks[0].text and "connections:write" not in checks[1].text
+
+
+# ------------------------------------------------------------------------ arranque
+
+
+class FakeSocket:
+    """Lo que `serve` usa de Bolt, sin red: la app, su cliente y la conexión."""
+
+    def __init__(self) -> None:
+        self.auth_error: Exception | None = None
+        self.open_error: Exception | None = None
+        self.connects = True
+        self.connected = self.closed = False
+        self.wss_uri: str | None = None
+        self.retry_handlers: list = []
+        self.client = self  # la app y el manejador comparten este objeto en las pruebas
+
+    def event(self, name):
+        return lambda function: function
+
+    def action(self, pattern):
+        return lambda function: function
+
+    async def auth_test(self) -> dict:
+        if self.auth_error:
+            raise self.auth_error
+        return {"ok": True, "user_id": BOT, "user": "kage", "team": "Acme"}
+
+    async def apps_connections_open(self, *, app_token: str) -> dict:
+        if self.open_error:
+            raise self.open_error
+        return {"ok": True, "url": "wss://recien-pedida"}
+
+    async def connect_async(self) -> None:
+        if not self.connects:
+            await asyncio.sleep(3600)  # como el cliente real: reintenta sin fin
+        self.connected = True
+
+    async def close_async(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def socket(layout, monkeypatch) -> FakeSocket:
+    fake = FakeSocket()
+    monkeypatch.setattr(slack_app, "AsyncApp", lambda token: fake)
+    monkeypatch.setattr(slack_app, "AsyncSocketModeHandler", lambda app, token: fake)
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("SLACK_APP_TOKEN", raising=False)
+    env(layout, "SLACK_BOT_TOKEN=xoxb-bien\nSLACK_APP_TOKEN=xapp-bien\n")
+    allow(layout, ANA)
+    return fake
+
+
+def serve(layout: Layout, settings: Settings, **options):
+    return slack_app.serve(load_profile("acme", layout), layout, settings, {}, **options)
+
+
+def stop_soon() -> None:
+    asyncio.get_running_loop().call_later(0.05, os.kill, os.getpid(), signal.SIGTERM)
+
+
+async def test_serve_connects_and_stops_on_a_signal(layout, settings, socket) -> None:
+    stop_soon()
+    assert await serve(layout, settings) == 0
+    assert socket.connected and socket.closed
+    assert socket.wss_uri == "wss://recien-pedida"  # no pide otra dirección para conectar
+    assert socket.retry_handlers  # espera y reintenta si Slack pide ir más despacio
+
+
+async def test_serve_rejects_a_bad_app_token_before_connecting(layout, settings, socket) -> None:
+    socket.open_error = SlackApiError("invalid_auth", {"ok": False, "error": "invalid_auth"})
+    with pytest.raises(slack_app.SlackError, match="SLACK_APP_TOKEN.*invalid_auth") as raised:
+        await serve(layout, settings)
+    assert not isinstance(raised.value, slack_app.SlackUnreachable)
+    assert not socket.connected  # el cliente real se quedaría reintentando para siempre
+
+
+async def test_serve_tells_no_network_from_bad_credentials(layout, settings, socket) -> None:
+    socket.auth_error = ConnectionRefusedError("sin red")
+    with pytest.raises(slack_app.SlackUnreachable, match="no se pudo conectar con Slack"):
+        await serve(layout, settings)
+    socket.auth_error = SlackApiError("invalid_auth", {"ok": False, "error": "invalid_auth"})
+    with pytest.raises(slack_app.SlackError, match="SLACK_BOT_TOKEN: Slack lo rechazó") as raised:
+        await serve(layout, settings)
+    assert not isinstance(raised.value, slack_app.SlackUnreachable)
+
+
+async def test_serve_can_be_stopped_while_it_is_still_connecting(layout, settings, socket) -> None:
+    socket.connects = False
+    stop_soon()
+    assert await asyncio.wait_for(serve(layout, settings), timeout=2) == 0
+    assert socket.closed and not socket.connected
+
+
+async def test_serve_gives_up_when_the_connection_never_opens(layout, settings, socket) -> None:
+    socket.connects = False
+    with pytest.raises(slack_app.SlackUnreachable, match="Socket Mode en 0 s"):
+        await serve(layout, settings, connect_timeout=0.05)
+    assert socket.closed
+
+
+def test_cli_exit_codes_tell_configuration_from_network(layout, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("KAGE_HOME", str(layout.home))
+    monkeypatch.delenv("KAGE_PROFILE", raising=False)
+
+    async def offline(*args, **kwargs) -> int:
+        raise slack_app.SlackUnreachable("sin red")
+
+    monkeypatch.setattr(slack_app, "serve", offline)
+    assert cli.main(["slack"]) == 1  # pasajero: quien lo lance puede reintentar
+    assert "sin red" in capsys.readouterr().err

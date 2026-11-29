@@ -34,3 +34,7 @@ permissions:
   tools: [Read, Grep, Glob, Bash, ToolSearch, WebSearch]
   # Buscar en la web es de nivel libre en este perfil.
   allow: [WebSearch]
+
+# Slack (opcional): IDs de miembro que pueden dar órdenes. Los tokens van en .env.
+slack:
+  allowed_users: []

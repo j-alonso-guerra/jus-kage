@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from claude_agent_sdk import (
@@ -46,6 +47,9 @@ class FakeClient:
 
     async def receive_response(self):
         for message in self.engine.scripts.pop(0):
+            if isinstance(message, asyncio.Event):
+                await message.wait()  # el guion se detiene aquí hasta que el test lo suelte
+                continue
             yield message
 
     async def interrupt(self) -> None:

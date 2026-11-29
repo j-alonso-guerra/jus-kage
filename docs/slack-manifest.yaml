@@ -1,0 +1,31 @@
+# Manifiesto de la app de Slack de Kage (fase 2).
+#
+# App nueva:      https://api.slack.com/apps → Create New App → From a manifest → pega esto.
+# App existente:  en la app → App Manifest, y compara: hacen falta Socket Mode, los tres
+#                 permisos del bot, los dos eventos y la pestaña de mensajes.
+display_information:
+  name: Kage
+  description: Agente personal
+features:
+  app_home:
+    home_tab_enabled: false
+    # Sin esto no se le pueden escribir mensajes directos al bot.
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  bot_user:
+    display_name: kage
+    always_online: false
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read   # recibir las menciones en canales
+      - chat:write          # responder
+      - im:history          # recibir los mensajes directos
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_mention
+      - message.im
+  socket_mode_enabled: true
+  org_deploy_enabled: false
+  token_rotation_enabled: false

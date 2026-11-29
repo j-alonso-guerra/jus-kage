@@ -163,6 +163,24 @@ class SkillOverride(_Model):
     max_budget_usd: float | None = Field(default=None, gt=0, le=500)
 
 
+class Slack(_Model):
+    """Quién puede darle órdenes al agente por Slack. Los tokens van en el `.env` del perfil."""
+
+    allowed_users: tuple[str, ...] = ()
+    # Trabajos a la vez, sumando todos los hilos. En cada hilo corre uno solo.
+    max_jobs: int = Field(default=2, ge=1, le=20)
+
+    @field_validator("allowed_users")
+    @classmethod
+    def _member_ids(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for user in value:
+            if not re.fullmatch(r"[UW][A-Z0-9]{2,}", user):
+                raise ValueError(
+                    f"{user!r} no es un ID de miembro de Slack (tienen la forma U012AB3CD)"
+                )
+        return value
+
+
 class ProfileConfig(_Model):
     """Contenido de `profile.yaml`."""
 
@@ -181,6 +199,7 @@ class ProfileConfig(_Model):
     mcp_servers: dict[str, McpServer] = Field(default_factory=dict)
     permissions: Permissions = Field(default_factory=Permissions)
     skills: dict[str, SkillOverride] = Field(default_factory=dict)
+    slack: Slack = Field(default_factory=Slack)
 
     @field_validator("name")
     @classmethod

@@ -10,6 +10,7 @@
     kage perfiles                     listar perfiles
     kage estado                       cambios por traer o subir y pendientes del perfil
     kage mcp [--detalle]              probar los servidores MCP del perfil
+    kage slack [--probar]             atender Slack (o solo comprobar la configuración)
 
 Dentro del chat: `/modelo <nombre>` cambia el modelo y `salir` termina.
 """
@@ -20,6 +21,7 @@ import argparse
 import asyncio
 import contextlib
 import datetime as dt
+import logging
 import os
 import signal
 import sys
@@ -58,7 +60,7 @@ from core.updates import (
     repo_state,
 )
 
-SUBCOMMANDS = ("sesiones", "perfiles", "mcp", "estado")
+SUBCOMMANDS = ("sesiones", "perfiles", "mcp", "estado", "slack")
 EXIT_WORDS = ("salir", "exit", "quit")
 
 
@@ -186,7 +188,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kage",
         description="Kage (影): agente personal. Sin orden abre un chat; con orden la ejecuta.",
-        epilog="Subcomandos: sesiones · perfiles · estado · mcp [--detalle] [servidor…]",
+        epilog="Subcomandos: sesiones · perfiles · estado · mcp [--detalle] [servidor…] · "
+        "slack [--probar]",
     )
     parser.add_argument("orden", nargs="*", help="la orden, o un subcomando")
     parser.add_argument("--profile", "--perfil", dest="profile", metavar="PERFIL",
@@ -197,6 +200,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--modelo", metavar="MODELO", help="modelo para esta ejecución")
     parser.add_argument("--detalle", action="store_true",
                         help="con `mcp`: lista cada herramienta y su nivel de permiso")  # fmt: skip
+    parser.add_argument("--probar", action="store_true",
+                        help="con `slack`: comprueba tokens y permisos, y termina")  # fmt: skip
     parser.add_argument("--version", action="version", version=f"kage {__version__}")
     return parser
 
@@ -476,6 +481,47 @@ def _print_mcp(ctx: _Context, names: list[str], detail: bool) -> int:
     return 1 if failed else 0
 
 
+def _slack(ctx: _Context, check_only: bool) -> int:
+    """Atiende Slack con el perfil activo, o solo comprueba su configuración."""
+    try:
+        # Aquí y no arriba: el resto de la CLI funciona sin las dependencias de Slack.
+        from interfaces import slack_app
+    except ImportError as error:
+        print(f"kage: falta una dependencia de Slack ({error.name}). Reinstala Kage.",
+              file=sys.stderr)  # fmt: skip
+        return 2
+    profile = ctx.profile
+    try:
+        if check_only:
+            checks = asyncio.run(slack_app.diagnose(profile))
+            print(f"Slack · perfil {profile.name}\n")
+            for check in checks:
+                print(f"  {'✓' if check.ok else '✗'} {check.text}")
+            failed = sum(not check.ok for check in checks)
+            if failed:
+                print(f"\n{failed} por corregir.")
+                return 1
+            print(
+                "\nLo que no se puede comprobar desde aquí: que la app esté suscrita a los "
+                "eventos `app_mention` y `message.im`, y que App Home permita mensajes "
+                "directos.\nPruébalo con `kage slack` y un mensaje directo al bot."
+            )
+            return 0
+        logging.basicConfig(
+            level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+        )
+        return asyncio.run(slack_app.serve(profile, ctx.layout, ctx.settings, ctx.skills))
+    except slack_app.SlackUnreachable as error:
+        # Sin red o Slack caído: no es un error de configuración, se puede reintentar.
+        print(ctx.renderer.style.error(f"kage: {error}"), file=sys.stderr)
+        return 1
+    except slack_app.SlackError as error:
+        print(ctx.renderer.style.error(f"kage: {error}"), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
 def main(argv: list[str] | None = None) -> int:
     # Intercalado: permite `kage mcp --detalle servidor` y `kage "orden" --modelo x`.
     args = _build_parser().parse_intermixed_args(argv)
@@ -506,6 +552,8 @@ def main(argv: list[str] | None = None) -> int:
             return _print_mcp(ctx, words[1:], args.detalle)
         if command == "estado":
             return _print_status(ctx)
+        if command == "slack":
+            return _slack(ctx, args.probar)
 
         prompt = " ".join(words).strip()
         if not prompt and not sys.stdin.isatty():

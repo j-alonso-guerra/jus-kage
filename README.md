@@ -4,8 +4,8 @@ Agente personal en Python sobre el [Claude Agent SDK](https://code.claude.com/do
 Tiene un núcleo que es tuyo y no cambia entre trabajos, y un perfil por empresa que se
 enchufa y se desenchufa. La especificación completa está en [PLAN.md](PLAN.md).
 
-**Estado: fase 1 terminada** (agente por CLI, solo lectura). Slack, la escritura con
-aprobación y los disparadores son las fases 2 a 4 y todavía no existen.
+**Estado: fase 2** (agente por CLI y por Slack, solo lectura). La escritura con aprobación
+y los disparadores son las fases 3 y 4 y todavía no existen.
 
 ## Uso
 
@@ -20,6 +20,8 @@ kage sesiones                          # listar sesiones guardadas
 kage perfiles                          # listar perfiles
 kage estado                            # cambios por traer o subir, y pendientes del perfil
 kage mcp --detalle                     # probar los servidores MCP y ver el nivel de cada herramienta
+kage slack --probar                    # comprobar tokens, permisos y conexión con Slack
+kage slack                             # atender menciones y mensajes directos (ver Slack)
 ```
 
 Dentro del chat: `/modelo <nombre>` cambia el modelo y `salir` termina. Ctrl-C interrumpe el
@@ -57,7 +59,10 @@ kage/
 │  ├─ events.py           tipos propios: pedido, eventos y resultado de un trabajo
 │  └─ memory/             memoria personal (Markdown)
 ├─ skills/revisar-pr/     instrucciones de la skill
-├─ interfaces/cli.py      la CLI (slack_app.py y triggers.py llegan en las fases 2 y 4)
+├─ interfaces/
+│  ├─ cli.py              la CLI (triggers.py llega en la fase 4)
+│  └─ slack_app.py        la app de Slack: Bolt en Socket Mode
+├─ docs/                  manifiesto de la app de Slack
 ├─ profiles/
 │  ├─ personal/           perfil personal (se versiona)
 │  ├─ _template/          punto de partida para un perfil nuevo (se versiona)
@@ -89,8 +94,8 @@ Cada una tiene un test que falla si se rompe (`tests/test_architecture.py` y vec
 | Con aprobación | Todo lo que escribe fuera de la memoria | Callback `can_use_tool` → función de aprobación |
 | Nunca | Fusionar, desplegar, borrar ramas o datos, producción | `disallowed_tools` más un hook que corre antes de cada acción |
 
-En la fase 1 la función de aprobación es `read_only_approver`, que rechaza todo: nada que
-escriba se ejecuta, salvo la memoria. La fase 3 solo cambia esa función (sí/no en la CLI,
+Hasta la fase 2 la función de aprobación es `read_only_approver`, que rechaza todo: nada que
+escriba se ejecuta, salvo la memoria. Vale igual en la CLI y en Slack. La fase 3 solo cambia esa función (sí/no en la CLI,
 botones en Slack).
 
 Además de los tres niveles:
@@ -133,6 +138,55 @@ que lanza el agente.
 Un servidor que entra con OAuth reutiliza la sesión de Claude Code si en el perfil tiene el
 mismo nombre y la misma URL que en `~/.claude.json`. Si aparece como `needs-auth`, vuelve a
 iniciar sesión desde Claude Code con `/mcp`.
+
+## Slack
+
+`kage slack` conecta el perfil activo con una app de Slack por Socket Mode: no hace falta una
+URL pública, el proceso abre la conexión hacia Slack. Mientras el proceso corre, Kage
+responde; si se apaga, los mensajes de ese rato se pierden (el servicio con reinicio
+automático es la fase 4).
+
+- **A quién responde.** Solo a los IDs de `slack.allowed_users` del perfil. La lista vacía no
+  deja pasar a nadie. A quien no está en ella le contesta una vez con su ID, para que sea
+  fácil añadirlo.
+- **Qué escucha.** Menciones en los canales donde esté invitado (`@kage revisa el PR 7`) y
+  mensajes directos. En un canal hay que mencionarlo en cada mensaje, también dentro del
+  hilo; en un mensaje directo no.
+- **Un hilo es una sesión.** Contesta siempre en un hilo. Responder dentro de ese hilo
+  retoma la conversación con su contexto, aunque el proceso se haya reiniciado. Un mensaje
+  nuevo fuera del hilo empieza otra sesión. Aparecen en `kage sesiones` como
+  `slack:<canal>:<hilo>`.
+- **Un trabajo a la vez por hilo.** Si llega otra orden mientras trabaja, pide esperar.
+  `cancelar` en el hilo interrumpe el trabajo. `slack.max_jobs` limita los trabajos
+  simultáneos entre todos los hilos; los demás esperan en cola.
+- **Qué se publica.** Solo la respuesta del agente y un contador de pasos mientras trabaja.
+  Los comandos, las rutas, el costo, el modelo y los avisos de configuración no salen a
+  Slack: quedan en la terminal de `kage slack` y en `state/journal.jsonl`.
+- **Skills.** Funcionan los disparadores (`revisa el PR …`). Slack se queda con los mensajes
+  que empiezan con `/`, así que la forma explícita va después de la mención:
+  `@kage /revisar-pr 7`.
+
+### Configurar la app
+
+1. Crea la app en <https://api.slack.com/apps> con [docs/slack-manifest.yaml](docs/slack-manifest.yaml)
+   (*Create New App → From a manifest*). Si ya tienes una, compárala con ese archivo: necesita
+   Socket Mode, los permisos `app_mentions:read`, `chat:write` e `im:history`, los eventos
+   `app_mention` y `message.im`, y la pestaña de mensajes de App Home activada.
+2. *Basic Information → App-Level Tokens → Generate*, con el permiso `connections:write`.
+   Ese token (`xapp-…`) es `SLACK_APP_TOKEN`.
+3. *Install App → Install to Workspace*. El *Bot User OAuth Token* (`xoxb-…`) es
+   `SLACK_BOT_TOKEN`. Si después cambias permisos o eventos, hay que reinstalar.
+4. Guarda los dos tokens en `profiles/<perfil>/.env`.
+5. Pon tu ID de miembro en `profile.yaml` (en Slack: tu perfil → ⋮ → *Copiar ID de miembro*):
+
+   ```yaml
+   slack:
+     allowed_users: [U012AB3CD]
+   ```
+
+6. `kage --profile <perfil> slack --probar` comprueba los tokens, los permisos del bot, la
+   conexión de Socket Mode y la lista de usuarios.
+7. `kage --profile <perfil> slack` y escríbele al bot por mensaje directo.
 
 ## Memoria
 

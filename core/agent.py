@@ -487,7 +487,11 @@ class Job:
         self._interrupted = False
 
     async def interrupt(self) -> None:
-        """Detiene el trabajo en curso. La sesión queda guardada hasta ese punto."""
+        """Detiene el trabajo en curso. La sesión queda guardada hasta ese punto.
+
+        Si el motor todavía no recibió la orden (está arrancando, o el trabajo ni
+        empezó), la orden ya no se le envía.
+        """
         self._interrupted = True
         if self._client is not None:
             await self._client.interrupt()
@@ -576,6 +580,9 @@ class Job:
         stderr_tail: deque[str] = deque(maxlen=15)
         result: JobResult | None = None
         profile = self.request.profile
+        if self._interrupted:
+            yield self._interrupted_before_start(plan)
+            return
         try:
             with _mcp_arguments(profile, plan.servers, plan.job_id) as (public, extra_args):
                 options = build_options(
@@ -589,13 +596,17 @@ class Job:
                 )
                 async with ClaudeSDKClient(options=options) as client:
                     self._client = client
-                    await client.query(plan.user_message)
-                    async for message in client.receive_response():
-                        for event in self._translate(message, state, plan):
-                            if isinstance(event, JobResult):
-                                result = event
-                            else:
-                                yield event
+                    if self._interrupted:
+                        # La interrupción llegó mientras arrancaba el motor.
+                        result = self._interrupted_before_start(plan)
+                    else:
+                        await client.query(plan.user_message)
+                        async for message in client.receive_response():
+                            for event in self._translate(message, state, plan):
+                                if isinstance(event, JobResult):
+                                    result = event
+                                else:
+                                    yield event
         except ClaudeSDKError as error:
             if result is None:
                 detail = str(error)
@@ -614,6 +625,15 @@ class Job:
             self._client = None
         if result is not None:
             yield result
+
+    def _interrupted_before_start(self, plan: Plan) -> JobResult:
+        return JobResult(
+            job_id=plan.job_id,
+            ok=False,
+            status="interrupted",
+            model=plan.model,
+            error="interrumpido antes de empezar",
+        )
 
     def _translate(self, message: Any, state: _StreamState, plan: Plan) -> list[Event]:
         if isinstance(message, StreamEvent):
