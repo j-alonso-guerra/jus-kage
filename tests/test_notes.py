@@ -15,6 +15,8 @@ FAKE_GITHUB_TOKEN = "gh" + "p_" + "a1b2c3d4e5" * 4
 FAKE_MODEL_KEY = "sk-" + "ant-" + "api03-" + "abcdefghijklmnopqrstuvwxyz"
 FAKE_PRIVATE_KEY = "-----BEGIN RSA " + "PRIVATE KEY-----"
 FAKE_CHAT_TOKEN = "xo" + "xb-" + "1234567890-abcdefghij"
+FAKE_APP_TOKEN = "xa" + "pp-1-" + "A0123456789-1234567890123-abcdef0123456789"
+FAKE_REFRESH_TOKEN = "xo" + "xe-1-" + "abcdefghij1234567890"
 
 
 @pytest.fixture
@@ -114,12 +116,21 @@ def test_invalid_names(name: str) -> None:
         ("ok", "clave " + FAKE_MODEL_KEY),
         ("ok", FAKE_PRIVATE_KEY),
         (FAKE_CHAT_TOKEN, "contenido"),
+        ("ok", "el de la aplicación es " + FAKE_APP_TOKEN),
+        ("ok", "y el de renovar, " + FAKE_REFRESH_TOKEN),
     ],
 )
 def test_rejects_bad_notes_and_secrets(store: MemoryStore, description: str, body: str) -> None:
     with pytest.raises(NoteError):
         store.save("perfil", "nota", description, body)
     assert store.list_notes("perfil") == []
+
+
+def test_naming_a_kind_of_token_is_not_a_secret(store: MemoryStore) -> None:
+    """Decir cómo empieza un token no es guardarlo."""
+    body = "El del bot empieza con xoxb- y el de la aplicación con xapp-… Van en `.env`."
+    store.save("perfil", "slack", "Dónde van los tokens de Slack", body)
+    assert [note.slug for note in store.list_notes("perfil")] == ["slack"]
 
 
 def test_search_ignores_case_and_accents(store: MemoryStore) -> None:
