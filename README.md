@@ -347,6 +347,10 @@ triggers:
   cada PR nuevo le corre `revisar-pr` y te manda la revisión. Si después llegan commits
   nuevos y te la vuelven a pedir, lo revisa otra vez diciendo qué cambió. Los borradores se
   saltan. `max_per_day` (10) pone tope al gasto: lo que sobre espera al día siguiente.
+  Para GitHub, «te piden revisión» incluye lo que se le pide a cualquier equipo al que
+  pertenezcas, y en una organización grande eso son cientos de PRs. Antes de activarlo,
+  mira cuántos salen (`gh search prs --review-requested=@me --state=open`) y acótalo con
+  `repos` (solo esos repos) y `max_age_days` (solo los que tuvieron actividad hace poco).
 - **`resumen-diario`.** A la hora indicada, los días indicados, corre la skill
   `resumen-diario`: lo que espera tu revisión, cómo van tus PRs, tus tareas y dónde te
   mencionaron. Si a esa hora Kage estaba apagado, lo manda al arrancar ese mismo día.

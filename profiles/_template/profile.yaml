@@ -89,6 +89,8 @@ triggers:
     # every_minutes: 15
     # include: [review-requested]   # también `assigned`: los PRs que te asignan
     # owners: []                    # dueños de los repos a vigilar; vacío: github.org
+    # repos: []                     # solo estos repos (dueño/repo); vacío: todos los de owners
+    # max_age_days: 14              # solo PRs con actividad en los últimos días; sin esto, todos
     # skip_drafts: true
     # max_per_day: 10               # tope de revisiones por día
   daily_summary:          # resumen de lo que espera por ti

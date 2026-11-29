@@ -206,6 +206,12 @@ class AssignedPrs(_Model):
     # Dueños (organizaciones o usuarios) de los repos a vigilar. Vacío: `github.org` si el
     # perfil la tiene; si no, todos.
     owners: tuple[str, ...] = ()
+    # Repos a vigilar, como `dueño/repo`. Vacío: todos los de `owners`. Sirve cuando la
+    # revisión se le pide a un equipo entero y solo interesan algunos repos.
+    repos: tuple[str, ...] = ()
+    # Solo los PRs con actividad en los últimos días. Sin valor: todos, también los que
+    # llevan meses abiertos.
+    max_age_days: int | None = Field(default=None, ge=1, le=365)
     skip_drafts: bool = True
     # Tope de revisiones por día: cada una cuesta lo que cuesta un trabajo.
     max_per_day: int = Field(default=10, ge=1, le=200)
@@ -224,6 +230,14 @@ class AssignedPrs(_Model):
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", owner):
                 raise ValueError(f"{owner!r} no es un usuario ni una organización de GitHub")
         return value
+
+    @field_validator("repos")
+    @classmethod
+    def _repo_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for repo in value:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[\w.-]+", repo):
+                raise ValueError(f"{repo!r} no tiene la forma dueño/repo")
+        return tuple(dict.fromkeys(value))
 
 
 class DailySummary(_Model):

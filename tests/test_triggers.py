@@ -277,6 +277,20 @@ async def test_assigned_prs_can_be_watched_too(world, layout) -> None:
     assert first[-4:] == ["--owner", "acme-inc", "--owner", "acme-labs"]
 
 
+async def test_the_watch_can_be_narrowed_to_some_repos_and_to_recent_activity(
+    world, layout
+) -> None:
+    """Donde la revisión se le pide a equipos enteros, «asignados» son cientos de PRs."""
+    extra = "    repos: [acme-inc/api, acme-labs/web, acme-inc/api]\n    max_age_days: 7\n"
+    configure(layout, PRS_ON + extra)
+    await world.triggers().run(ASSIGNED_PRS)
+    (search,) = world.gh.calls
+    assert search[-4:] == ["--repo", "acme-inc/api", "--repo", "acme-labs/web"]
+    assert "--owner" not in search  # cada repo ya dice de quién es
+    since = search[search.index("--updated") + 1]
+    assert since == ">=2026-11-23"  # una semana antes del lunes 30
+
+
 async def test_what_github_returns_is_checked_before_use(world, layout) -> None:
     configure(layout, PRS_ON)
     world.gh.found = [
@@ -625,6 +639,9 @@ def test_trigger_settings_are_validated(layout) -> None:
         ("  deliver_to: '@ana'\n", "ID de miembro"),
         ("  assigned_prs:\n    include: []\n", "al menos"),
         ("  assigned_prs:\n    owners: ['acme inc']\n", "no es un usuario"),
+        ("  assigned_prs:\n    repos: [api]\n", "dueño/repo"),
+        ("  assigned_prs:\n    repos: ['acme-inc/api --owner otro']\n", "dueño/repo"),
+        ("  assigned_prs:\n    max_age_days: 0\n", "greater than or equal to 1"),
         ("  assigned_prs:\n    every_minutes: 1\n", "greater than or equal to 5"),
     ],
 )

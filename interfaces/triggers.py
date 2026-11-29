@@ -476,7 +476,13 @@ class Triggers:
         for kind in config.include:
             args = ["search", "prs", _GH_FLAG[kind], "--state=open", "--limit", "50"]
             args += ["--json", "number,title,url,repository,isDraft,updatedAt"]
-            for owner in owners:
+            if config.max_age_days is not None:
+                since = self._clock().date() - dt.timedelta(days=config.max_age_days)
+                args += ["--updated", f">={since.isoformat()}"]
+            # Cada repo ya dice de quién es: con una lista de repos no se filtra por dueño.
+            for repo in config.repos:
+                args += ["--repo", repo]
+            for owner in () if config.repos else owners:
                 args += ["--owner", owner]
             try:
                 items = json.loads(await self._gh(args))
