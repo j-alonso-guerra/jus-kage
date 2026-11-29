@@ -94,7 +94,7 @@ def test_invalid_skills(layout: Layout, content: str) -> None:
 
 def test_shipped_skills_load() -> None:
     skills = load_skills(REPO_ROOT / "skills")
-    assert {"revisar-pr", "crear-tarea"} <= set(skills)
+    assert set(skills) == {"revisar-pr", "crear-tarea", "resumen-diario"}
 
 
 @pytest.fixture
@@ -145,3 +145,24 @@ def test_skills_never_template_a_body_in_double_quotes(shipped) -> None:
     for skill in shipped.values():
         assert '--body "' not in skill.instructions, skill.name
         assert '--title "' not in skill.instructions, skill.name
+
+
+def test_daily_summary_skill_routes_and_stays_out_of_the_way(shipped) -> None:
+    for prompt in (
+        "resumen del día",
+        "Resumen diario",
+        "dame el resumen de hoy",
+        "/resumen-diario",
+    ):
+        assert route(prompt, shipped)[0].name == "resumen-diario", prompt
+    for prompt in (
+        "resume este PR en una frase",
+        "¿qué hace el resumen de ventas?",
+        "resumen del PR 12 que abrí hoy",
+        "resumen de la reunión de hoy",
+        "dame un resumen de lo que cambió hoy en el repo",
+    ):
+        skill = route(prompt, shipped)[0]
+        assert skill is None or skill.name != "resumen-diario", prompt
+    summary = shipped["resumen-diario"]
+    assert summary.mcp == ("tareas",) and "solo lectura" in summary.instructions

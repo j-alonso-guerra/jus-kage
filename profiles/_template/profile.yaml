@@ -72,3 +72,19 @@ slack:
   allowed_users: []       # IDs de miembro (U012AB3CD). Vacío: nadie.
   # max_jobs: 2           # trabajos a la vez entre todos los hilos
   # approval_timeout_minutes: 30   # lo que espera una aprobación antes de darse por rechazada
+
+# Disparadores (opcional): trabajos que Kage lanza solo mientras `kage slack` está encendido.
+# El resultado llega por mensaje directo de Slack. Estado: `kage disparadores`.
+triggers:
+  # deliver_to: U012AB3CD  # quién recibe los resultados; por defecto, el primero de allowed_users
+  assigned_prs:           # revisa los PRs en los que te piden revisión
+    enabled: false
+    # every_minutes: 15
+    # include: [review-requested]   # también `assigned`: los PRs que te asignan
+    # owners: []                    # dueños de los repos a vigilar; vacío: github.org
+    # skip_drafts: true
+    # max_per_day: 10               # tope de revisiones por día
+  daily_summary:          # resumen de lo que espera por ti
+    enabled: false
+    # at: "09:00"                   # hora local
+    # days: [lun, mar, mie, jue, vie]

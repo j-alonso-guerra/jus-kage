@@ -35,6 +35,14 @@ permissions:
   # Buscar en la web es de nivel libre en este perfil.
   allow: [WebSearch]
 
+# Disparadores (opcional): revisar solo los PRs en los que te piden revisión y mandarte un
+# resumen cada mañana. Corren dentro de `kage slack`. Detalle en el README.
+triggers:
+  assigned_prs:
+    enabled: false
+  daily_summary:
+    enabled: false
+
 # Slack (opcional): IDs de miembro que pueden dar órdenes. Los tokens van en .env.
 slack:
   allowed_users: []

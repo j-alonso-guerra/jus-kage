@@ -365,3 +365,65 @@ async def test_the_reason_is_shown_without_control_characters() -> None:
         "┌ Kage pide aprobación · gh pr\\u001b[1A\\u001b[2K comment │ gh pr view 7 cambia" in shown
     )
     assert shown.count("\n│ ") == 1  # una sola línea de acción: la de verdad
+
+
+# --------------------------------------------------------------------------- disparadores
+
+
+def enable_triggers(home, text: str) -> None:
+    path = home.profile_dir("acme") / "profile.yaml"
+    path.write_text(path.read_text() + "triggers:\n" + text)
+
+
+def test_triggers_status(home, capsys) -> None:
+    assert cli.main(["disparadores"]) == 0
+    out = capsys.readouterr().out
+    assert "prs-asignados   apagado  cada 15 min" in out and "resumen-diario  apagado" in out
+    assert "última vez: nunca" in out and "kage disparar <nombre>" in out
+
+    enable_triggers(home, "  deliver_to: U0ANA\n  assigned_prs:\n    enabled: true\n")
+    assert cli.main(["disparadores"]) == 0
+    out = capsys.readouterr().out
+    assert "prs-asignados   activo " in out and "mensaje directo a U0ANA" in out
+
+
+def test_firing_a_trigger_by_hand_prints_the_result(home, engine, capsys, monkeypatch) -> None:
+    async def gh(args) -> str:
+        if list(args[:2]) == ["search", "prs"]:
+            return (
+                '[{"number": 7, "title": "Arregla el login", "isDraft": false, "updatedAt": "t1",'
+                ' "url": "https://github.com/acme-inc/api/pull/7",'
+                ' "repository": {"nameWithOwner": "acme-inc/api"}}]'
+            )
+        return '{"headRefOid": "c0ffee0123456789", "state": "OPEN"}'
+
+    monkeypatch.setattr("interfaces.triggers.gh_runner", lambda profile: gh)
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("SLACK_APP_TOKEN", raising=False)
+    engine.scripts.append(
+        [fakes.init(), fakes.says("**Veredicto:** aprobar."), fakes.done("**Veredicto:** aprobar.")]
+    )
+    # Funciona aunque el disparador esté apagado en el perfil: es para probarlo.
+    assert cli.main(["disparar", "prs-asignados"]) == 0
+    out = capsys.readouterr().out
+    assert "El resultado sale en la terminal" in out
+    assert "Revisión de acme-inc/api#7: Arregla el login" in out
+    assert "https://github.com/acme-inc/api/pull/7" in out and "**Veredicto:** aprobar." in out
+    assert "kage --sesion pr-acme-inc-api-7-c0ffee0" in out
+    assert "prs-asignados: 1 asignados · 1 revisados" in out
+    # La sesión se puede retomar con esa clave desde la CLI.
+    store = SessionStore(home.profile_dir("acme") / "state", "acme")
+    assert store.get("pr-acme-inc-api-7-c0ffee0").session_id == "sid-1"
+
+
+def test_firing_needs_a_known_trigger(home, capsys, monkeypatch) -> None:
+    assert cli.main(["disparar"]) == 2
+    assert cli.main(["disparar", "inventado"]) == 2
+    assert "prs-asignados, resumen-diario" in capsys.readouterr().out
+
+    async def broken(args) -> str:
+        raise cli.TriggerError("`gh search prs` falló: sin red")
+
+    monkeypatch.setattr("interfaces.triggers.gh_runner", lambda profile: broken)
+    assert cli.main(["disparar", "prs-asignados"]) == 1
+    assert "sin red" in capsys.readouterr().err

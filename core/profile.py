@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +30,9 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 EffortLevel = Literal["low", "medium", "high", "xhigh", "max"]
+# Días de la semana como se escriben en un perfil, de lunes a domingo.
+WEEKDAYS = ("lun", "mar", "mie", "jue", "vie", "sab", "dom")
+MEMBER_ID = re.compile(r"[UW][A-Z0-9]{2,}")
 
 # Herramientas base del agente. Ninguna escribe archivos: lo que escribe fuera de la
 # memoria (comentar un PR, crear una tarea) pasa por Bash o por un servidor MCP, y pide
@@ -177,10 +181,90 @@ class Slack(_Model):
     @classmethod
     def _member_ids(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         for user in value:
-            if not re.fullmatch(r"[UW][A-Z0-9]{2,}", user):
+            if not MEMBER_ID.fullmatch(user):
                 raise ValueError(
                     f"{user!r} no es un ID de miembro de Slack (tienen la forma U012AB3CD)"
                 )
+        return value
+
+
+class AssignedPrs(_Model):
+    """Disparador que revisa los PRs en los que te piden revisión."""
+
+    enabled: bool = False
+    every_minutes: int = Field(default=15, ge=5, le=1440)
+    # Qué cuenta como «asignado»: que te pidan revisión, que te lo asignen, o las dos cosas.
+    include: tuple[Literal["review-requested", "assigned"], ...] = ("review-requested",)
+    # Dueños (organizaciones o usuarios) de los repos a vigilar. Vacío: `github.org` si el
+    # perfil la tiene; si no, todos.
+    owners: tuple[str, ...] = ()
+    skip_drafts: bool = True
+    # Tope de revisiones por día: cada una cuesta lo que cuesta un trabajo.
+    max_per_day: int = Field(default=10, ge=1, le=200)
+
+    @field_validator("include")
+    @classmethod
+    def _something(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value:
+            raise ValueError("pon al menos `review-requested` o `assigned`")
+        return tuple(dict.fromkeys(value))
+
+    @field_validator("owners")
+    @classmethod
+    def _owner_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for owner in value:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", owner):
+                raise ValueError(f"{owner!r} no es un usuario ni una organización de GitHub")
+        return value
+
+
+class DailySummary(_Model):
+    """Disparador que entrega un resumen del día."""
+
+    enabled: bool = False
+    at: str = "09:00"  # hora local, HH:MM
+    days: tuple[str, ...] = WEEKDAYS[:5]
+
+    @field_validator("at")
+    @classmethod
+    def _clock(cls, value: str) -> str:
+        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value):
+            raise ValueError("usa HH:MM en formato de 24 horas, por ejemplo 09:00")
+        return value
+
+    @field_validator("days", mode="before")
+    @classmethod
+    def _weekdays(cls, value: Any) -> Any:
+        if not isinstance(value, (list, tuple)):
+            return value
+        days = []
+        for day in value:
+            folded = unicodedata.normalize("NFKD", str(day)).encode("ascii", "ignore").decode()
+            folded = folded.strip().lower()[:3]
+            if folded not in WEEKDAYS:
+                raise ValueError(f"{day!r} no es un día (usa {', '.join(WEEKDAYS)})")
+            days.append(folded)
+        if not days:
+            raise ValueError("pon al menos un día")
+        return tuple(dict.fromkeys(days))
+
+
+class Triggers(_Model):
+    """Trabajos que Kage lanza solo. El resultado llega por mensaje directo de Slack."""
+
+    # ID de miembro de Slack que recibe los resultados. Por defecto, el primero de
+    # `slack.allowed_users`.
+    deliver_to: str | None = None
+    assigned_prs: AssignedPrs = Field(default_factory=AssignedPrs)
+    daily_summary: DailySummary = Field(default_factory=DailySummary)
+
+    @field_validator("deliver_to")
+    @classmethod
+    def _member_id(cls, value: str | None) -> str | None:
+        if value is not None and not MEMBER_ID.fullmatch(value):
+            raise ValueError(
+                f"{value!r} no es un ID de miembro de Slack (tienen la forma U012AB3CD)"
+            )
         return value
 
 
@@ -203,6 +287,7 @@ class ProfileConfig(_Model):
     permissions: Permissions = Field(default_factory=Permissions)
     skills: dict[str, SkillOverride] = Field(default_factory=dict)
     slack: Slack = Field(default_factory=Slack)
+    triggers: Triggers = Field(default_factory=Triggers)
 
     @field_validator("name")
     @classmethod
@@ -248,6 +333,25 @@ class LoadedProfile:
     @property
     def name(self) -> str:
         return self.config.name
+
+    @property
+    def delivery_user(self) -> str | None:
+        """A quién le llegan los resultados de los disparadores."""
+        allowed = self.config.slack.allowed_users
+        return self.config.triggers.deliver_to or (allowed[0] if allowed else None)
+
+    @property
+    def delivery_warning(self) -> str | None:
+        """Lo que conviene saber de la entrega de los disparadores, si hay algo."""
+        target = self.delivery_user
+        if target is None:
+            return "falta a quién entregar: define `triggers.deliver_to` o `slack.allowed_users`"
+        if target not in self.config.slack.allowed_users:
+            return (
+                f"{target} recibirá los resultados pero no podrá responder: no está en "
+                "`slack.allowed_users`"
+            )
+        return None
 
     def lookup_var(self, name: str) -> str | None:
         """Valor de una variable: primero el `.env` del perfil, después el entorno."""

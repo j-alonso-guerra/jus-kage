@@ -12,6 +12,9 @@ Cuando una acción escribe fuera de la memoria, quien dio la orden recibe la acc
 exacta con dos botones, Aprobar y Rechazar. Si la orden se dio en un canal, la
 pregunta llega por mensaje directo: lo que se va a ejecutar no se publica en el canal.
 
+Mientras está conectado también corre los disparadores del perfil (`interfaces.triggers`)
+y entrega sus resultados por mensaje directo. Responder en ese hilo continúa la sesión.
+
 Los tokens (`SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`) van en el `.env` del perfil.
 
 `SlackBot` no sabe nada de Bolt: recibe eventos ya decodificados y un cliente con los
@@ -46,8 +49,9 @@ from core.events import JobRequest, JobResult, Notice, ToolCall
 from core.permissions import ApprovalRequest, ApprovalResponse, approval_reason, approval_text
 from core.profile import LoadedProfile
 from core.prompt import owner_name
-from core.sessions import thread_key
+from core.sessions import SessionStore, thread_key
 from core.skills import Skill, route
+from interfaces.triggers import Deliver, Delivery, Triggers
 
 BOT_TOKEN_VAR = "SLACK_BOT_TOKEN"
 APP_TOKEN_VAR = "SLACK_APP_TOKEN"
@@ -211,6 +215,103 @@ def split_markdown(text: str, limit: int = MARKDOWN_LIMIT) -> list[str]:
     if any(item.strip() for item in current[reopened:]):
         chunks.append("\n".join([*current, close] if fence else current))
     return chunks
+
+
+async def publish(
+    client: Any,
+    *,
+    channel: str,
+    thread_ts: str | None = None,
+    ts: str | None = None,
+    text: str | None = None,
+    markdown: str | None = None,
+    note: str | None = None,
+    title: str | None = None,
+) -> Any:
+    """Publica un mensaje, o edita el mensaje `ts` si se indica. Devuelve lo que responde Slack.
+
+    El Markdown viaja en un bloque `markdown`, que Slack muestra tal cual. Si Slack lo
+    rechaza, se envía convertido a su formato propio. `note` es una línea pequeña al pie.
+    `title` va arriba como texto llano: sirve para texto ajeno (el título de un PR), que
+    así no se interpreta como formato ni como mención.
+    """
+    base: dict[str, Any] = {"channel": channel}
+    if ts is not None:
+        call = client.chat_update
+        base["ts"] = ts
+    else:
+        call = client.chat_postMessage
+        if thread_ts is not None:
+            base["thread_ts"] = thread_ts
+    if markdown is None:
+        return await call(**base, text=text or "")
+    fallback = to_mrkdwn(markdown)
+    blocks: list[dict[str, Any]] = [{"type": "markdown", "text": markdown}]
+    if title:
+        fallback = f"{escape(title)}\n\n{fallback}"
+        plain = {"type": "plain_text", "text": title[:3000], "emoji": False}
+        blocks.insert(0, {"type": "section", "text": plain})
+    if note:
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": escape(note)}]})
+    try:
+        return await call(**base, text=fallback[:3000], blocks=blocks)
+    except SlackApiError as error:
+        log.warning("Slack rechazó el bloque markdown (%s); se envía como texto", error)
+        return await call(**base, text=fallback + (f"\n\n_{escape(note)}_" if note else ""))
+
+
+async def deliver(client: Any, profile: LoadedProfile, delivery: Delivery) -> None:
+    """Entrega el resultado de un disparador por mensaje directo.
+
+    La sesión del trabajo queda atada al hilo de ese mensaje: responder ahí continúa la
+    conversación, ya con una persona que puede aprobar.
+    """
+    user = profile.delivery_user
+    if user is None:
+        raise SlackError(
+            "no hay a quién entregar: define `triggers.deliver_to` o `slack.allowed_users`"
+        )
+    body = delivery.text.strip() or "(sin contenido)"
+    if delivery.link:
+        body = f"{delivery.link}\n\n{body}"
+    first, *rest = split_markdown(body)
+    note = "Responde en este hilo para seguir con esto." if delivery.session_key else None
+    # El título puede traer texto ajeno (el de un PR): va aparte, como texto llano.
+    posted = await publish(client, channel=user, markdown=first, note=note, title=delivery.title)
+    channel, ts = str(posted["channel"]), str(posted["ts"])
+    if delivery.session_key:
+        # Antes de enviar el resto: el mensaje ya invita a responder, y la respuesta
+        # tiene que encontrar su sesión aunque falle lo que queda por enviar.
+        sessions = SessionStore(profile.state_dir, profile.name)
+        sessions.rebind(delivery.session_key, thread_key(channel, ts), origin="slack")
+    try:
+        for chunk in rest:
+            await publish(client, channel=channel, thread_ts=ts, markdown=chunk)
+    except SLACK_ERRORS as error:
+        # Lo principal ya llegó, y reintentar la entrega entera lo duplicaría.
+        log.error("no se pudo enviar el resto de «%s»: %s", delivery.title, error)
+        with contextlib.suppress(*SLACK_ERRORS):
+            await publish(
+                client,
+                channel=channel,
+                thread_ts=ts,
+                text="No pude enviar el resto. Pídeme en este hilo que lo repita.",
+            )
+
+
+def direct_delivery(profile: LoadedProfile) -> Deliver:
+    """Entrega por mensaje directo sin tener la app conectada (para `kage disparar`)."""
+    tokens = load_tokens(profile)
+    if profile.delivery_user is None:
+        raise SlackError(
+            "no hay a quién entregar: define `triggers.deliver_to` o `slack.allowed_users`"
+        )
+    client = AsyncWebClient(token=tokens.bot)
+
+    async def to_slack(delivery: Delivery) -> None:
+        await deliver(client, profile, delivery)
+
+    return to_slack
 
 
 # ------------------------------------------------------------------------- eventos
@@ -874,28 +975,43 @@ class SlackBot:
         text: str | None = None,
         markdown: str | None = None,
     ) -> None:
-        """Publica en el hilo, o edita el mensaje `ts` si se indica.
+        """Publica en el hilo del mensaje, o edita el mensaje `ts` si se indica."""
+        await publish(
+            self.client,
+            channel=incoming.channel,
+            thread_ts=incoming.thread_ts,
+            ts=ts,
+            text=text,
+            markdown=markdown,
+        )
 
-        El Markdown del agente viaja en un bloque `markdown`, que Slack muestra tal cual.
-        Si Slack lo rechaza, se envía convertido a su formato propio.
+    # -- disparadores
+
+    async def deliver(self, delivery: Delivery) -> None:
+        """Entrega el resultado de un disparador por mensaje directo."""
+        await deliver(self.client, self.profile, delivery)
+
+    async def run_unattended(self, request: JobRequest, key: str) -> JobResult:
+        """Corre un trabajo que no viene de un mensaje (el de un disparador).
+
+        Ocupa un puesto como cualquier otro y se interrumpe cuando Kage se cierra.
         """
-        base: dict[str, Any] = {"channel": incoming.channel}
-        if ts is None:
-            call = self.client.chat_postMessage
-            base["thread_ts"] = incoming.thread_ts
-        else:
-            call = self.client.chat_update
-            base["ts"] = ts
-        if markdown is None:
-            await call(**base, text=text or "")
-            return
-        fallback = to_mrkdwn(markdown)
-        blocks = [{"type": "markdown", "text": markdown}]
+        stopped = JobResult(job_id="", ok=False, status="interrupted", error="Kage se cerró")
+        if self._closing:
+            return stopped
+        running = self._running[key] = _Running()
         try:
-            await call(**base, text=fallback[:3000], blocks=blocks)
-        except SlackApiError as error:
-            log.warning("Slack rechazó el bloque markdown (%s); se envía como texto", error)
-            await call(**base, text=fallback)
+            async with self._slots:
+                if running.cancelled:
+                    return stopped
+                job = running.job = Job(request, key)
+                async for _ in job.stream():
+                    pass
+                assert job.result is not None
+                log.info("trabajo %s · %s · %s", job.plan.job_id, key, _footer(job.result))
+                return job.result
+        finally:
+            self._running.pop(key, None)
 
     # -- cierre
 
@@ -1062,6 +1178,11 @@ def register(app: AsyncApp, bot: SlackBot) -> None:
         await bot.on_action(body)
 
 
+def _report_crash(task: asyncio.Future[None]) -> None:
+    if not task.cancelled() and task.exception() is not None:
+        log.error("los disparadores se detuvieron por un error", exc_info=task.exception())
+
+
 async def serve(
     profile: LoadedProfile,
     layout: Layout,
@@ -1096,6 +1217,15 @@ async def serve(
     )
 
     register(app, bot)
+    triggers = Triggers(
+        layout=layout,
+        settings=settings,
+        profile=profile,
+        skills=skills,
+        deliver=bot.deliver,
+        run_job=bot.run_unattended,
+    )
+    scheduler: asyncio.Future[None] | None = None
     handler = AsyncSocketModeHandler(app, tokens.app)
     handler.client.wss_uri = str(opened["url"])  # la dirección recién pedida, sin pedir otra
     stop = asyncio.Event()
@@ -1129,11 +1259,22 @@ async def serve(
                 "slack.allowed_users está vacío: nadie puede dar órdenes. Escríbele al bot y "
                 "te responderá con tu ID para que lo añadas a profile.yaml"
             )
+        if triggers.enabled():
+            log.info("disparadores activos: %s", ", ".join(triggers.enabled()))
+            if profile.delivery_warning:
+                log.warning("disparadores: %s", profile.delivery_warning)
+            scheduler = asyncio.ensure_future(triggers.loop(stop))
+            scheduler.add_done_callback(_report_crash)
         await stopping
         if bot.busy:
             log.info("cerrando: se interrumpen %d trabajos en curso", bot.busy)
         await bot.shutdown()
+        if scheduler is not None:
+            # El disparador en curso ya recibió la interrupción: se le deja terminar.
+            await asyncio.wait({scheduler}, timeout=10)
     finally:
+        if scheduler is not None:
+            scheduler.cancel()
         connecting.cancel()
         stopping.cancel()
         for signum in (signal.SIGINT, signal.SIGTERM):

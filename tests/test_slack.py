@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
 
@@ -14,6 +15,7 @@ from slack_sdk.errors import SlackApiError
 
 import core.agent as agent
 from core.config import Layout, Settings
+from core.events import JobRequest
 from core.journal import Journal
 from core.permissions import ApprovalRequest
 from core.profile import ProfileError, load_profile
@@ -21,6 +23,7 @@ from core.sessions import SessionStore
 from core.skills import load_skills
 from interfaces import cli, slack_app
 from interfaces.slack_app import SlackBot, clean_text, parse_event, split_markdown, to_mrkdwn
+from interfaces.triggers import Delivery, Triggers
 
 from . import fakes
 
@@ -1164,3 +1167,196 @@ def test_plain_approval_blocks_fit_after_escaping() -> None:
     ][1:]
     assert sections and all(len(section) <= 3000 for section in sections)
     assert len(slack_app.approval_blocks(approval)) <= 50  # tope de bloques de un mensaje
+
+
+# ------------------------------------------------------------------------ disparadores
+
+
+def review_delivery(text: str = "**Veredicto:** aprobar.", key: str | None = "pr-x-7") -> Delivery:
+    return Delivery(
+        "prs-asignados",
+        title="Revisión de acme-inc/api#7: Arregla *todo* [urgente] <!channel>",
+        text=text,
+        link="https://github.com/acme-inc/api/pull/7",
+        session_key=key,
+    )
+
+
+async def test_a_trigger_result_arrives_by_direct_message(layout, slack) -> None:
+    allow(layout, ANA, "U0LUIS")
+    profile = load_profile("acme", layout)
+    SessionStore(profile.state_dir, "acme").record("pr-x-7", "sid-7", origin="disparador")
+    await slack_app.deliver(slack, profile, review_delivery())
+
+    ((kind, posted),) = slack.calls
+    assert kind == "post" and posted["channel"] == ANA and "thread_ts" not in posted
+    title, body, note = posted["blocks"]
+    # El título del PR es texto ajeno: va como texto llano, no como formato ni como mención.
+    assert title["text"] == {
+        "type": "plain_text",
+        "text": "Revisión de acme-inc/api#7: Arregla *todo* [urgente] <!channel>",
+        "emoji": False,
+    }
+    assert body["text"] == "https://github.com/acme-inc/api/pull/7\n\n**Veredicto:** aprobar."
+    assert "Responde en este hilo" in note["elements"][0]["text"]
+    # Lo que sale en la notificación: sin barras de escape y sin la mención activa.
+    assert posted["text"].startswith("Revisión de acme-inc/api#7: Arregla *todo* [urgente] &lt;!")
+    assert "<!channel>" not in posted["text"] and "\\" not in posted["text"]
+    # La sesión queda en el hilo de ese mensaje: responder ahí la continúa.
+    store = SessionStore(profile.state_dir, "acme")
+    assert store.get("pr-x-7") is None
+    session = store.get("slack:D0ANA:900.000001")
+    assert (session.session_id, session.origin) == ("sid-7", "slack")
+
+
+async def test_a_long_trigger_result_continues_in_its_thread(layout, slack, monkeypatch) -> None:
+    allow(layout, ANA)
+    monkeypatch.setattr(slack_app.split_markdown, "__defaults__", (120,))
+    text = "\n\n".join(f"Hallazgo número {number} de la revisión." for number in range(8))
+    await slack_app.deliver(slack, load_profile("acme", layout), review_delivery(text, None))
+    first, *rest = slack.calls
+    assert len(rest) >= 2 and all(kw["thread_ts"] == "900.000001" for _, kw in rest)
+    assert all(kw["channel"] == "D0ANA" for _, kw in rest)
+    # Sin sesión no hay nada que continuar: título y texto, sin la nota.
+    assert [block["type"] for block in first[1]["blocks"]] == ["section", "markdown"]
+
+
+async def test_the_thread_gets_its_session_even_if_the_rest_fails_to_send(
+    layout, slack, monkeypatch
+) -> None:
+    allow(layout, ANA)
+    profile = load_profile("acme", layout)
+    SessionStore(profile.state_dir, "acme").record("pr-x-7", "sid-7", origin="disparador")
+    monkeypatch.setattr(slack_app.split_markdown, "__defaults__", (120,))
+    text = "\n\n".join(f"Hallazgo número {number} de la revisión." for number in range(8))
+    original = slack.chat_postMessage
+
+    async def flaky(**kwargs) -> dict:
+        if kwargs.get("thread_ts") and kwargs.get("blocks"):
+            raise ConnectionResetError("se cortó")
+        return await original(**kwargs)
+
+    slack.chat_postMessage = flaky
+    await slack_app.deliver(slack, profile, review_delivery(text))  # no lanza: lo principal llegó
+    # El mensaje invita a responder en el hilo, y la respuesta encuentra su sesión.
+    store = SessionStore(profile.state_dir, "acme")
+    assert store.get("slack:D0ANA:900.000001").session_id == "sid-7"
+    assert "No pude enviar el resto" in slack.texts("post")[-1]
+
+
+async def test_delivery_needs_someone_to_deliver_to(layout, slack) -> None:
+    with pytest.raises(slack_app.SlackError, match="no hay a quién entregar"):
+        await slack_app.deliver(slack, load_profile("acme", layout), review_delivery())
+    path = layout.profile_dir("acme") / "profile.yaml"
+    path.write_text(path.read_text() + "triggers:\n  deliver_to: U0LUIS\n")
+    await slack_app.deliver(slack, load_profile("acme", layout), review_delivery(key=None))
+    assert slack.calls[0][1]["channel"] == "U0LUIS"
+
+
+async def test_replying_to_a_trigger_result_continues_with_a_person(
+    layout, settings, slack, engine
+) -> None:
+    """Fase 4: un PR asignado llega ya revisado sin pedirlo, y se puede seguir desde ahí."""
+    allow(layout, ANA, extra="triggers:\n  assigned_prs:\n    enabled: true\n")
+    bot = make_bot(layout, settings, slack)
+
+    async def gh(args) -> str:
+        if list(args[:2]) == ["search", "prs"]:
+            item = {
+                "number": 7,
+                "title": "Arregla el login",
+                "url": "https://github.com/acme-inc/api/pull/7",
+                "repository": {"nameWithOwner": "acme-inc/api"},
+                "isDraft": False,
+                "updatedAt": "2026-11-30T10:00:00Z",
+            }
+            return json.dumps([item])
+        return json.dumps({"headRefOid": "c0ffee" + "0" * 34, "state": "OPEN"})
+
+    triggers = Triggers(
+        layout=layout,
+        settings=settings,
+        profile=bot.profile,
+        skills=bot.skills,
+        deliver=bot.deliver,
+        run_job=bot.run_unattended,
+        gh=gh,
+    )
+    publish = fakes.asks(
+        "Bash", {"command": "gh pr review 7 -R acme-inc/api --comment --body 'ok'"}
+    )
+    engine.scripts += [
+        [fakes.init("sid-pr"), fakes.says("**Veredicto:** aprobar."),
+         fakes.done("**Veredicto:** aprobar.", session_id="sid-pr")],
+        [fakes.init("sid-pr"), publish, fakes.says("Publicada."),
+         fakes.done("Publicada.", session_id="sid-pr")],
+    ]  # fmt: skip
+
+    assert await triggers.run("prs-asignados") == "1 asignados · 1 revisados"
+    (review,) = engine.connections
+    assert '<skill nombre="revisar-pr">' in review.prompt
+    assert "Aprobaciones: no disponibles" in review.prompt
+    ((kind, message),) = slack.calls
+    assert kind == "post" and message["channel"] == ANA
+    assert "Arregla el login" in message["blocks"][0]["text"]["text"]
+    assert "**Veredicto:** aprobar." in message["blocks"][1]["text"]
+
+    # Ana responde en el hilo del mensaje que le llegó, en su mensaje directo con el bot.
+    reply = direct("publícala como comentario", ts="950.1", thread_ts="900.000001")
+    await bot.handle({**reply, "channel": "D0ANA"})
+    await asyncio.sleep(0.01)
+    follow_up = engine.connections[1]
+    assert follow_up.options.resume == "sid-pr"  # la misma conversación de la revisión
+    assert "Aprobaciones: disponibles" in follow_up.prompt
+    approval_id, ts, asked = approval_in(slack)
+    assert shown_action(asked) == publish.input["command"]
+    await bot.on_action(click(approval_id, ts, channel="D0ANA"))
+    await bot.drain()
+    assert publish.result.behavior == "allow"
+
+
+async def test_unattended_jobs_take_a_slot_and_stop_on_shutdown(
+    layout, settings, slack, engine
+) -> None:
+    allow(layout, ANA, extra="  max_jobs: 1\n")
+    bot = make_bot(layout, settings, slack)
+    gate = asyncio.Event()
+    engine.scripts += [[fakes.init(), gate, fakes.done("x")], simple("después")]
+    request = JobRequest(
+        prompt="resumen", profile=bot.profile, layout=layout, settings=settings,
+        interface="disparador",
+    )  # fmt: skip
+    background = asyncio.ensure_future(bot.run_unattended(request, "resumen-1"))
+    await asyncio.sleep(0.01)
+    await bot.handle(direct("hola"))
+    await asyncio.sleep(0.01)
+    assert len(engine.connections) == 1 and "⏳ En cola…" in slack.texts("post")
+
+    await bot.shutdown(timeout=1)
+    assert engine.connections[0].interrupted
+    gate.set()
+    await background
+    assert bot.busy == 0 and bot._slots._value == 1
+    late = await bot.run_unattended(request, "resumen-2")
+    assert late.status == "interrupted" and len(engine.connections) == 1  # ya no arranca nada
+
+
+async def test_serve_runs_the_scheduler_only_with_triggers_enabled(
+    layout, settings, socket, monkeypatch
+) -> None:
+    started = []
+
+    async def loop(self, stop, tick: float = 30.0) -> None:
+        started.append(self.enabled())
+        await stop.wait()
+
+    monkeypatch.setattr(Triggers, "loop", loop)
+    stop_soon()
+    assert await serve(layout, settings) == 0
+    assert started == []  # ningún disparador activo: no hay planificador
+
+    path = layout.profile_dir("acme") / "profile.yaml"
+    path.write_text(path.read_text() + "triggers:\n  daily_summary:\n    enabled: true\n")
+    stop_soon()
+    assert await serve(layout, settings) == 0
+    assert started == [["resumen-diario"]]

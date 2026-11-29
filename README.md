@@ -4,8 +4,8 @@ Agente personal en Python sobre el [Claude Agent SDK](https://code.claude.com/do
 Tiene un núcleo que es tuyo y no cambia entre trabajos, y un perfil por empresa que se
 enchufa y se desenchufa. La especificación completa está en [PLAN.md](PLAN.md).
 
-**Estado: fase 3** (agente por CLI y por Slack, con escritura bajo aprobación). Los
-disparadores, el servicio y los flujos completos son la fase 4 y todavía no existen.
+**Estado: fase 4 en curso.** Agente por CLI y por Slack, con escritura bajo aprobación,
+disparadores y servicio de systemd. Falta el flujo de tarea a PR en un worktree.
 
 ## Uso
 
@@ -22,6 +22,9 @@ kage estado                            # cambios por traer o subir, y pendientes
 kage mcp --detalle                     # probar los servidores MCP y ver el nivel de cada herramienta
 kage slack --probar                    # comprobar tokens, permisos y conexión con Slack
 kage slack                             # atender menciones y mensajes directos (ver Slack)
+kage disparadores                      # qué disparadores tiene el perfil y cuándo corrieron
+kage disparar prs-asignados            # correr un disparador ahora
+kage servicio instalar                 # dejar `kage slack` corriendo como servicio
 ```
 
 Dentro del chat: `/modelo <nombre>` cambia el modelo y `salir` termina. Ctrl-C interrumpe el
@@ -40,8 +43,8 @@ uv tool install --editable .          # deja el comando `kage` en ~/.local/bin
 ```
 
 Hace falta `gh` autenticado. Sin `ANTHROPIC_API_KEY`, el motor usa la sesión de Claude Code
-de la máquina; para correr como servicio (fase 4) conviene una credencial propia y autorizada
-para ese uso, en el `.env` del perfil.
+de la máquina; para correr como [servicio](#servicio) conviene una credencial propia y
+autorizada para ese uso, en el `.env` del perfil.
 
 ## Estructura
 
@@ -61,10 +64,12 @@ kage/
 │  ├─ updates.py          recordatorios: cambios entre máquinas y pendientes
 │  ├─ events.py           tipos propios: pedido, eventos y resultado de un trabajo
 │  └─ memory/             memoria personal (Markdown)
-├─ skills/                revisar-pr y crear-tarea: instrucciones de cada skill
+├─ skills/                revisar-pr, crear-tarea y resumen-diario
 ├─ interfaces/
-│  ├─ cli.py              la CLI (triggers.py llega en la fase 4)
-│  └─ slack_app.py        la app de Slack: Bolt en Socket Mode
+│  ├─ cli.py              la CLI
+│  ├─ slack_app.py        la app de Slack: Bolt en Socket Mode
+│  ├─ triggers.py         los disparadores y su planificador
+│  └─ service.py          la unidad de systemd
 ├─ docs/                  manifiesto de la app de Slack
 ├─ profiles/
 │  ├─ personal/           perfil personal (se versiona)
@@ -180,8 +185,8 @@ iniciar sesión desde Claude Code con `/mcp`.
 
 `kage slack` conecta el perfil activo con una app de Slack por Socket Mode: no hace falta una
 URL pública, el proceso abre la conexión hacia Slack. Mientras el proceso corre, Kage
-responde; si se apaga, los mensajes de ese rato se pierden (el servicio con reinicio
-automático es la fase 4).
+responde; si se apaga, los mensajes de ese rato se pierden. Para dejarlo siempre encendido
+está el [servicio](#servicio).
 
 - **A quién responde.** Solo a los IDs de `slack.allowed_users` del perfil. La lista vacía no
   deja pasar a nadie. A quien no está en ella le contesta una vez con su ID, para que sea
@@ -201,6 +206,8 @@ automático es la fase 4).
   Slack: quedan en la terminal de `kage slack` y en `state/journal.jsonl`. La excepción es
   la acción que pide tu aprobación, que te llega solo a ti.
 - **Aprobaciones.** Con botones, como cuenta la sección [Permisos](#aprobaciones).
+- **Disparadores.** Mientras `kage slack` está encendido corre los
+  [disparadores](#disparadores) del perfil y te manda sus resultados por mensaje directo.
 - **Skills.** Funcionan los disparadores (`revisa el PR …`). Slack se queda con los mensajes
   que empiezan con `/`, así que la forma explícita va después de la mención:
   `@kage /revisar-pr 7`.
@@ -228,6 +235,65 @@ automático es la fase 4).
 6. `kage --profile <perfil> slack --probar` comprueba los tokens, los permisos del bot, la
    conexión de Socket Mode y la lista de usuarios.
 7. `kage --profile <perfil> slack` y escríbele al bot por mensaje directo.
+
+## Disparadores
+
+Trabajos que Kage lanza solo, sin que nadie se los pida. Corren dentro de `kage slack` y
+entregan el resultado por mensaje directo. Se activan en el perfil:
+
+```yaml
+triggers:
+  assigned_prs:
+    enabled: true
+  daily_summary:
+    enabled: true
+    at: "09:00"
+```
+
+- **`prs-asignados`.** Cada 15 minutos le pregunta a GitHub en qué PRs te piden revisión
+  (`gh search prs --review-requested=@me`, limitado a `github.org` si el perfil la tiene). A
+  cada PR nuevo le corre `revisar-pr` y te manda la revisión. Si después llegan commits
+  nuevos y te la vuelven a pedir, lo revisa otra vez diciendo qué cambió. Los borradores se
+  saltan. `max_per_day` (10) pone tope al gasto: lo que sobre espera al día siguiente.
+- **`resumen-diario`.** A la hora indicada, los días indicados, corre la skill
+  `resumen-diario`: lo que espera tu revisión, cómo van tus PRs, tus tareas y dónde te
+  mencionaron. Si a esa hora Kage estaba apagado, lo manda al arrancar ese mismo día.
+
+Detrás de un disparador no hay nadie que pueda aprobar: sus trabajos son de solo lectura.
+Pero el mensaje que recibes abre un hilo, y **responder en ese hilo continúa la sesión**,
+ya contigo delante: «publícala como comentario» te pide la aprobación como siempre.
+
+`kage disparadores` dice cuáles están activos y cuándo corrieron. `kage disparar <nombre>`
+corre uno ahora, esté activo o no: sirve para probarlo. Sale por Slack si el perfil lo tiene
+configurado y, si no, en la terminal.
+
+Lo que recuerdan (qué PR ya se revisó y en qué commit) está en
+`profiles/<perfil>/state/triggers.json`. Borrar ese archivo hace que vuelvan a empezar.
+
+## Servicio
+
+Para que Kage atienda Slack y lance los disparadores sin una terminal abierta:
+
+```bash
+kage --profile <perfil> servicio            # muestra la unidad de systemd
+kage --profile <perfil> servicio instalar   # la escribe y dice cómo activarla
+systemctl --user daemon-reload
+systemctl --user enable --now kage-<perfil>.service
+loginctl enable-linger                      # que siga sin sesión abierta y arranque solo
+journalctl --user -u kage-<perfil>.service -f
+```
+
+Es una unidad del usuario, una por perfil, que corre `kage slack`. Si el proceso muere o no
+hay red, systemd lo reinicia a los 30 segundos y sigue intentándolo. Si lo que falla es la
+configuración (un token rechazado, un perfil que no existe), no lo reinicia: reintentar no
+lo arregla, y el motivo queda en `journalctl`.
+
+La unidad guarda la ruta de Kage, la del Python con el que se instaló y el `PATH` de ese
+momento, para encontrar `gh` y `git`. Si mueves Kage o cambias de entorno, vuelve a correr
+`kage servicio instalar`.
+
+Como servicio, el motor necesita una credencial que no dependa de tu sesión de terminal:
+`ANTHROPIC_API_KEY` en el `.env` del perfil.
 
 ## Memoria
 

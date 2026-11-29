@@ -125,6 +125,22 @@ class SessionStore:
         sessions = [self._to_session(key, raw) for key, raw in self._read().items()]
         return sorted(sessions, key=lambda session: session.updated, reverse=True)
 
+    def rebind(self, key: str, new_key: str, *, origin: str | None = None) -> Session | None:
+        """Pasa una sesión a otra clave, por ejemplo al hilo donde se entregó su resultado.
+
+        Devuelve None si la sesión no existe (el trabajo no llegó a crear una).
+        """
+        if not _KEY.fullmatch(new_key):
+            raise SessionError(f"clave de sesión inválida: {new_key!r}")
+        with self._locked() as data:
+            raw = data.pop(key, None)
+            if raw is None:
+                return None
+            if origin:
+                raw["origin"] = origin
+            data[new_key] = raw
+        return self._to_session(new_key, raw)
+
     def record(
         self,
         key: str,

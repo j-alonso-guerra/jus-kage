@@ -11,6 +11,9 @@
     kage estado                       cambios por traer o subir y pendientes del perfil
     kage mcp [--detalle]              probar los servidores MCP del perfil
     kage slack [--probar]             atender Slack (o solo comprobar la configuración)
+    kage disparadores                 qué disparadores tiene el perfil y cuándo corrieron
+    kage disparar <nombre>            correr un disparador ahora
+    kage servicio [instalar|quitar]   la unidad de systemd que mantiene `kage slack` corriendo
 
 Dentro del chat: `/modelo <nombre>` cambia el modelo y `salir` termina.
 
@@ -72,8 +75,13 @@ from core.updates import (
     refresh_in_background,
     repo_state,
 )
+from interfaces import service
+from interfaces.triggers import NAMES as TRIGGER_NAMES
+from interfaces.triggers import Deliver, Delivery, TriggerError, Triggers
 
-SUBCOMMANDS = ("sesiones", "perfiles", "mcp", "estado", "slack")
+SUBCOMMANDS = (
+    "sesiones", "perfiles", "mcp", "estado", "slack", "disparadores", "disparar", "servicio",
+)  # fmt: skip
 EXIT_WORDS = ("salir", "exit", "quit")
 
 
@@ -300,7 +308,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="kage",
         description="Kage (影): agente personal. Sin orden abre un chat; con orden la ejecuta.",
         epilog="Subcomandos: sesiones · perfiles · estado · mcp [--detalle] [servidor…] · "
-        "slack [--probar]",
+        "slack [--probar] · disparadores · disparar <nombre> · servicio [instalar|quitar]",
     )
     parser.add_argument("orden", nargs="*", help="la orden, o un subcomando")
     parser.add_argument("--profile", "--perfil", dest="profile", metavar="PERFIL",
@@ -498,6 +506,8 @@ def _remind(ctx: _Context, *, interactive: bool) -> None:
 def _age(moment: dt.datetime | None) -> str:
     if moment is None:
         return "nunca"
+    if moment.tzinfo is not None:
+        moment = moment.astimezone().replace(tzinfo=None)
     hours = (dt.datetime.now() - moment).total_seconds() / 3600
     if hours < 1:
         return "hace menos de una hora"
@@ -638,6 +648,115 @@ def _slack(ctx: _Context, check_only: bool) -> int:
         return 130
 
 
+def _terminal_delivery(ctx: _Context) -> Deliver:
+    """Entrega el resultado de un disparador en la terminal."""
+    style = ctx.renderer.style
+
+    async def to_terminal(delivery: Delivery) -> None:
+        print(style.bold(delivery.title))
+        if delivery.link:
+            print(delivery.link)
+        print("\n" + delivery.text.strip() + "\n")
+        if delivery.session_key:
+            print(style.dim(f'Para seguir: kage --sesion {delivery.session_key} "…"'))
+
+    return to_terminal
+
+
+def _trigger_delivery(ctx: _Context) -> tuple[Deliver, str]:
+    """Por dónde sale el resultado de `kage disparar`: Slack si está configurado."""
+    try:
+        from interfaces import slack_app
+
+        return slack_app.direct_delivery(ctx.profile), "por mensaje directo de Slack"
+    except ImportError:
+        return _terminal_delivery(ctx), "en la terminal"
+    except slack_app.SlackError:
+        return _terminal_delivery(ctx), "en la terminal (Slack no está configurado en el perfil)"
+
+
+def _print_triggers(ctx: _Context) -> int:
+    profile = ctx.profile
+    triggers = Triggers(
+        layout=ctx.layout,
+        settings=ctx.settings,
+        profile=profile,
+        skills=ctx.skills,
+        deliver=_terminal_delivery(ctx),
+    )
+    try:
+        rows = triggers.status()
+    except TriggerError as error:
+        print(ctx.renderer.style.error(f"kage: {error}"), file=sys.stderr)
+        return 1
+    print(f"Disparadores del perfil {profile.name}:\n")
+    for row in rows:
+        state = "activo " if row.enabled else "apagado"
+        line = f"{row.name:<15} {state}  {row.schedule:<28} última vez: {_age(row.last_run)}"
+        print(line + (f"  ·  {row.detail}" if row.detail else ""))
+    target = profile.delivery_user
+    print(
+        "\nSe activan en profile.yaml (`triggers`) y corren mientras `kage slack` está "
+        "encendido.\nPara probar uno ahora: kage disparar <nombre>"
+    )
+    if target:
+        print(f"Los resultados le llegan por mensaje directo a {target}.")
+    if profile.delivery_warning and (target or triggers.enabled()):
+        print(ctx.renderer.style.warn(f"! Disparadores: {profile.delivery_warning}."))
+    return 0
+
+
+def _fire(ctx: _Context, names: list[str]) -> int:
+    if len(names) != 1 or names[0] not in TRIGGER_NAMES:
+        print(f"Uso: kage disparar <nombre>   (nombres: {', '.join(TRIGGER_NAMES)})")
+        return 2
+    deliver, where = _trigger_delivery(ctx)
+    triggers = Triggers(
+        layout=ctx.layout,
+        settings=ctx.settings,
+        profile=ctx.profile,
+        skills=ctx.skills,
+        deliver=deliver,
+    )
+    ctx.renderer.info(f"{names[0]}: corriendo… El resultado sale {where}.")
+    try:
+        summary = asyncio.run(triggers.run(names[0]))
+    except TriggerError as error:
+        print(ctx.renderer.style.error(f"kage: {error}"), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        ctx.renderer.warn("cancelado")
+        return 130
+    print(f"{names[0]}: {summary}")
+    return 0
+
+
+def _service(ctx: _Context, words: list[str]) -> int:
+    profile = ctx.profile.name
+    action = words[0] if words else ""
+    if action == "instalar" and len(words) == 1:
+        path = service.install(ctx.layout, profile)
+        print(f"Unidad escrita en {path}\n\n{service.next_steps(profile)}")
+        return 0
+    if action == "quitar" and len(words) == 1:
+        path = service.remove(profile)
+        if path is None:
+            print(f"No hay ninguna unidad instalada para el perfil {profile}.")
+            return 1
+        name = service.unit_name(profile)
+        print(
+            f"Unidad borrada: {path}\nSi estaba activa:\n"
+            f"  systemctl --user disable --now {name}\n  systemctl --user daemon-reload"
+        )
+        return 0
+    if words:
+        print("Uso: kage servicio [instalar|quitar]")
+        return 2
+    print(service.unit_text(ctx.layout, profile), end="")
+    print(f"\n# Iría en {service.unit_path(profile)}. Para escribirla: kage servicio instalar")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     # Intercalado: permite `kage mcp --detalle servidor` y `kage "orden" --modelo x`.
     args = _build_parser().parse_intermixed_args(argv)
@@ -670,6 +789,12 @@ def main(argv: list[str] | None = None) -> int:
             return _print_status(ctx)
         if command == "slack":
             return _slack(ctx, args.probar)
+        if command == "disparadores":
+            return _print_triggers(ctx)
+        if command == "disparar":
+            return _fire(ctx, words[1:])
+        if command == "servicio":
+            return _service(ctx, words[1:])
 
         prompt = " ".join(words).strip()
         if not prompt and not sys.stdin.isatty():

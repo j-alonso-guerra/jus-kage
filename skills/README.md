@@ -48,4 +48,5 @@ skills:
 
 ## Skills previstas
 
-`revisar-pr` y `crear-tarea` existen. `resumen-diario` llega con la fase 4.
+`revisar-pr`, `crear-tarea` y `resumen-diario`. La última también la lanza el disparador
+del mismo nombre.

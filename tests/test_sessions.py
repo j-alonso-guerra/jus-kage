@@ -69,3 +69,16 @@ def test_invalid_records(acme) -> None:
         store.record("ok", "")
     store.record(thread_key("C1", "1.2"), "id-hilo", origin="slack")
     assert store.get("slack:C1:1.2").origin == "slack"
+
+
+def test_rebind_moves_a_session_to_another_key(tmp_path) -> None:
+    """El resultado de un disparador se entrega en un hilo: la sesión pasa a ese hilo."""
+    store = SessionStore(tmp_path, "acme")
+    store.record("pr-acme-inc-api-7-abc1234", "sid-1", origin="disparador", total_cost_usd=0.4)
+    moved = store.rebind("pr-acme-inc-api-7-abc1234", "slack:D1:900.000001", origin="slack")
+    assert (moved.session_id, moved.origin, moved.cost_usd) == ("sid-1", "slack", 0.4)
+    assert store.get("pr-acme-inc-api-7-abc1234") is None
+    assert store.get("slack:D1:900.000001").session_id == "sid-1"
+    assert store.rebind("no-existe", "slack:D1:1.1") is None
+    with pytest.raises(SessionError):
+        store.rebind("slack:D1:900.000001", "clave inválida")
