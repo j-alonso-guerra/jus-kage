@@ -80,6 +80,11 @@ THREAD_CHARS = 6_000
 THREAD_PAGE = 1000  # mensajes por página: el máximo que da Slack
 THREAD_PAGES = 15  # páginas que se leen de un hilo, como mucho
 THREADS_TRACKED = 2000  # hilos de los que se recuerda hasta dónde leyó el agente
+# Con esto el agente puede nombrar a alguien de forma que Slack le avise.
+_WRITER = (
+    "Te escribe <@{user}> por Slack. Para mencionar a una persona escribe su identificador "
+    "así, `<@U…>`: Slack lo muestra con su nombre y le avisa."
+)
 _UNMENTIONED = (
     "Este mensaje llegó sin mencionarte, en un hilo de Slack en el que ya participas. Si va "
     "contigo, o continúa lo que estabas haciendo, responde como siempre. Si {owner} le está "
@@ -844,9 +849,12 @@ class SlackBot:
             interface="slack",
             skill=skill,
             approver=functools.partial(self._ask, incoming, key, progress),
-            notes=()
+            notes=(_WRITER.format(user=incoming.user),)
             if incoming.mentioned
-            else (_UNMENTIONED.format(owner=owner, silence=SILENCE),),
+            else (
+                _WRITER.format(user=incoming.user),
+                _UNMENTIONED.format(owner=owner, silence=SILENCE),
+            ),
             data=(context,) if context is not None else (),
         )
         job = running.job = Job(request, key)
@@ -966,9 +974,9 @@ class SlackBot:
             if mine:
                 who = "(tú) Kage"
             elif author == incoming.user:
-                who = f"(quien te escribe ahora) {await self._name(author)}"
+                who = f"(quien te escribe ahora) {await self._name(author)} <@{author}>"
             elif author:
-                who = f"(otra persona) {await self._name(author)}"
+                who = f"(otra persona) {await self._name(author)} <@{author}>"
             else:
                 # Una integración (CI, alertas…): no tiene usuario, solo el nombre que se pone.
                 who = f"(un bot) {_label(str(message.get('username') or '')) or 'sin nombre'}"
