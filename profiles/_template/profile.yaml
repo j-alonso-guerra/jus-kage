@@ -69,7 +69,8 @@ permissions:
   deny_bash: []           # regex sobre comandos de Bash que nunca se ejecutan
   # Escrituras hacia fuera que no piden aprobación mientras haya una persona delante. Se
   # pueden liberar: gh pr comment, gh pr review, gh pr create, gh pr edit, gh issue comment,
-  # gh issue create y git push (solo desde un taller). Vacío: todas preguntan.
+  # gh issue create, git push (solo desde un taller) y git fetch (de origin, en tus clones).
+  # Vacío: todas preguntan.
   free_writes: []
 
 # Lo que este perfil cambia de una skill (opcional).

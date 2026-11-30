@@ -2369,6 +2369,35 @@ def test_a_workshop_push_can_be_freed_and_its_rules_stay(
     assert bash(trusting, f"git -C {dirs['repo']} push origin mi-rama") is ASK
 
 
+def test_fetching_into_a_clone_of_the_user_can_be_freed(
+    trusting: Policy, policy: Policy, dirs: dict[str, Path]
+) -> None:
+    """Para leer la rama de un PR hay que traerla: no toca ni sus archivos ni sus ramas."""
+    repo = dirs["repo"]
+    fetching = replace(trusting, free_actions=trusting.free_actions | {"git fetch"})
+    for command in (
+        f"git -C {repo} fetch -q origin main rama/de-un-pr",
+        f"git -C {repo} fetch origin",
+        f"git -C {repo} fetch --prune",
+        f"R={repo}; git -C $R fetch -q origin main 2>&1 | tail -2; git -C $R log -1 origin/main",
+    ):
+        assert bash(fetching, command) is FREE, command
+        assert bash(trusting, command) is ASK, command  # este perfil no la liberó
+        assert bash(policy, command) is ASK, command
+        assert bash(replace(fetching, free_writes=False), command) is ASK, command
+    for command in (
+        f"git -C {repo} fetch origin main:main",  # reescribiría una rama del usuario
+        f"git -C {repo} fetch origin +refs/heads/*:refs/heads/*",
+        f"git -C {repo} fetch https://otro.example.com/repo.git main",
+        f"git -C {repo} fetch otro-remoto main",
+        f"git -C {repo} fetch --upload-pack='sh x.sh' origin",
+        f"git -C {repo} fetch --all",
+        "git -C /tmp fetch origin",  # fuera de lo que el agente lee
+        f"git -C {repo} pull origin main",  # esto sí cambia sus archivos
+    ):
+        assert bash(fetching, command) is ASK, command
+
+
 async def test_a_freed_write_is_written_down(trusting: Policy) -> None:
     events: list[tuple[str, dict]] = []
     gate = PermissionGate(

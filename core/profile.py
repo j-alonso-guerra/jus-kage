@@ -41,7 +41,7 @@ DEFAULT_TOOLS = ("Read", "Grep", "Glob", "Bash", "ToolSearch", "Edit", "Write")
 # leer enteras: a qué repo van, con qué opciones y qué archivos adjuntan.
 FREE_WRITES = (
     "gh pr comment", "gh pr review", "gh pr create", "gh pr edit", "gh issue comment",
-    "gh issue create", "git push",
+    "gh issue create", "git push", "git fetch",
 )  # fmt: skip
 
 

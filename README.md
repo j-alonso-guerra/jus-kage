@@ -192,8 +192,8 @@ mcp_servers:
 ```
 
 - Se pueden liberar `gh pr comment`, `gh pr review`, `gh pr create`, `gh pr edit`,
-  `gh issue comment`, `gh issue create` y `git push`, y nada más: son las escrituras que la
-  política sabe leer enteras. Lo de nivel «nunca» no se libera.
+  `gh issue comment`, `gh issue create`, `git push` y `git fetch`, y nada más: son las
+  escrituras que la política sabe leer enteras. Lo de nivel «nunca» no se libera.
 - **Libre no es a ciegas.** Un `gh` libre tiene que decir a qué repo va (`-R dueño/repo`), y
   ese repo tiene que ser de `github.org` o del dueño de alguno de los `repos` del perfil: un
   comentario libre hacia cualquier repo de GitHub sería una forma de sacar lo que el agente
@@ -203,6 +203,9 @@ mcp_servers:
 - `git push` es libre solo desde un taller y con sus reglas de siempre: solo en su comando,
   a una rama con nombre que no esté protegida, sin forzar. Lo que haya en un clon tuyo lo
   subes tú.
+- `git fetch` es libre en tus clones en su forma simple: de `origin` y con nombres de rama
+  (`git fetch origin main rama-del-pr`). Pone al día lo que el clon sabe del remoto, que es
+  lo que hace falta para leer la rama de un PR, y no toca ni tus archivos ni tus ramas.
 - **Hace falta una persona en la conversación.** En un trabajo que corre solo (un
   disparador, una tubería) estas escrituras siguen sin hacerse.
 - Cada una queda en el registro como `free_write`, con la acción exacta.

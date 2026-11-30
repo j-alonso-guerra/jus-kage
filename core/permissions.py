@@ -2065,6 +2065,26 @@ class Policy:
         # Lo que nombre tiene que poder leerse: un archivo de fuera no entra por aquí.
         return self._classify_reader(positionals, where)
 
+    def _free_fetch(self, tokens: Sequence[Token], where: Path) -> bool:
+        """Si un `git fetch` en un clon del usuario es de los que el perfil deja libres.
+
+        Traer lo nuevo de `origin` no toca ni sus archivos ni sus ramas: pone al día lo
+        que el clon sabe del remoto, que es lo que hace falta para leer la rama de un PR.
+        Con `origen:destino`, con un `+` o desde otra dirección sí reescribiría ramas
+        locales o bajaría de donde diga el comando: eso sigue pidiendo aprobación.
+        """
+        if not (self.free_writes and "git fetch" in self.free_actions):
+            return False
+        if not _inside(where, self.read_roots):
+            return False
+        names = _positionals(tokens, _GIT_WORKSHOP["fetch"])
+        if names is None or any(token.dynamic or token.glob for token in names):
+            return False
+        texts = [token.text for token in names]
+        return texts[:1] in ([], ["origin"]) and all(
+            _BRANCH_NAME.fullmatch(name) for name in texts[1:]
+        )
+
     def _classify_push(self, tokens: Sequence[Token], where: Path, shell: _Shell) -> Decision:
         """`git push`: se aprueba viéndolo, y solo si se lee a dónde sube y qué sube."""
         simple_form = (
@@ -2220,6 +2240,8 @@ class Policy:
 
         if _git_read(sub, rest):
             return self._classify_git_read(sub, rest, tail, where)
+        if sub == "fetch" and self._free_fetch(tail, where):
+            return _free_write("trae lo nuevo del remoto, y el perfil lo deja libre")
         # El mensaje de un commit o el nombre de una rama son datos, no comandos.
         plain = sub in ("add", "commit", "tag", "switch", "checkout", "merge", "fetch", "pull")
         return _ask(f"git {sub} cambia el repositorio", understood=plain)
