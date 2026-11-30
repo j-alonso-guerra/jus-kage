@@ -213,7 +213,8 @@ def lex(
         if started:
             text = "".join(buffer)
             # En zsh, `=nombre` al empezar una palabra se cambia por la ruta de ese programa.
-            expands = dynamic or (equals and len(text) > 1)
+            # Solo zsh: si el comando va a correr en bash, `====` es un texto más.
+            expands = dynamic or (equals and len(text) > 1 and not bash)
             tokens.append(Token(text, dynamic=expands, glob=glob, literal=literal))
         reset()
 
@@ -1365,7 +1366,7 @@ class Policy:
             if str(directory) in command:
                 return _never(f"{directory} pertenece a otro perfil")
 
-        parsed = parse(command)
+        parsed = parse(command, None, self.bash)
         # Dentro de `bash -c` o de una sustitución ya no es el comando que se ve arriba.
         shell = _Shell(base, direct=depth == 0)
         others = 0

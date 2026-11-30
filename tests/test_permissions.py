@@ -2227,6 +2227,9 @@ def test_what_will_run_in_bash_is_read_the_way_bash_reads_it(
     ):
         assert bash(policy, command) is ASK, command  # sin saber el shell, no se da por leído
         assert bash(in_bash, command) is FREE, command
+    # Para zsh, una palabra que empieza por `=` es la ruta de un programa (`=ls`).
+    assert bash(policy, "echo ====; echo =ls") is ASK
+    assert bash(in_bash, "echo ====; echo =ls") is FREE
     # Con el valor puesto, lo que no se hace sigue sin hacerse.
     secret = dirs["home"] / ".ssh"
     assert bash(in_bash, f"d={secret}; cat $d/id_ed25519") is NEVER
