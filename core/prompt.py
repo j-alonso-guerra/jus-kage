@@ -121,7 +121,8 @@ commits que ya subiste: si tu rama se quedó atrás, ponte al día con `git merg
 herramienta. Si algo no lo pudiste comprobar, dilo.
 - Cita lo que encuentres con `ruta:línea` o con el enlace, para que se pueda verificar.
 - Lanza a la vez las lecturas que no dependen una de otra.
-- Usa Read, Grep y Glob para archivos, y Bash para `gh`, `git` y consultas.
+- Usa Read, Grep y Glob para archivos, y Bash para `gh`, `git` y consultas. Tus comandos \
+corren en bash, también cuando el shell de la máquina es otro.
 - Tu directorio de trabajo es un espacio vacío del perfil; el código está en los directorios \
 que se listan más abajo. Para un repo en GitHub usa `gh … -R dueño/repo`; para un clon local, \
 `git -C <ruta>`. Cada comando de Bash empieza en ese directorio: un `cd` vale solo dentro \

@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import time
 import warnings
 from collections import deque
@@ -521,10 +522,12 @@ def build_options(
     workshop_server: Any = None,
     extra_args: Mapping[str, str | None] | None = None,
     stderr: Callable[[str], None] | None = None,
+    bash: str | None = None,
 ) -> ClaudeAgentOptions:
     """Traduce el plan de un trabajo a opciones del motor.
 
-    `mcp_servers` y `extra_args` salen de `_mcp_arguments`.
+    `mcp_servers` y `extra_args` salen de `_mcp_arguments`. `bash` es la ruta del bash en
+    el que corren los comandos que pasan por la puerta.
     """
     config = profile.config
     policy = plan.policy
@@ -534,7 +537,7 @@ def build_options(
     ) -> PermissionResultAllow | PermissionResultDeny:
         verdict = await gate.resolve(tool_name, tool_input)
         if verdict.allowed:
-            pinned = _pinned(tool_name, tool_input, policy.workdir)
+            pinned = _pinned(tool_name, tool_input, policy.workdir, bash)
             return PermissionResultAllow(updated_input=pinned)
         return PermissionResultDeny(message=verdict.message)
 
@@ -594,17 +597,27 @@ def build_options(
     )
 
 
-def _pinned(tool_name: str, tool_input: dict[str, Any], workdir: Path) -> dict[str, Any]:
-    """El mismo comando, empezando sin falta en la carpeta de trabajo.
+def _pinned(
+    tool_name: str, tool_input: dict[str, Any], workdir: Path, bash: str | None = None
+) -> dict[str, Any]:
+    """El mismo comando, empezando sin falta en la carpeta de trabajo y corriendo en bash.
 
     La política lee las rutas relativas desde esa carpeta. Si el motor viniera de un `cd`
     anterior, lo aprobado y lo ejecutado serían cosas distintas: `echo x > notas.txt`
     escribiría en otro sitio. Con esto, lo que se decide es lo que corre.
+
+    Lo mismo con el shell. El motor usa el del usuario, que puede ser zsh, y el modelo
+    escribe para bash: en zsh, `$B:src/main` no es la variable y un texto, es la variable
+    con un trozo cambiado. Con `bash`, el comando se le pasa entero a ese bash, entre
+    comillas simples: el shell del motor no llega a leerlo.
     """
     command = tool_input.get("command")
     if tool_name != "Bash" or not isinstance(command, str):
         return tool_input
     start = f"builtin cd -- {shlex.quote(str(workdir))} || exit 97"
+    if bash:
+        # `BASH_ENV` vacío: un bash que no es interactivo cargaría el archivo que nombre.
+        command = f"BASH_ENV= {shlex.quote(bash)} --noprofile --norc -c {shlex.quote(command)}"
     return {**tool_input, "command": f"{start}\n{command}"}
 
 
@@ -650,8 +663,14 @@ class Job:
             self.plan.job_id
         )
         self.workspaces = Workspaces(profile)
+        # Los comandos que pasan por la puerta corren en bash, si la máquina lo tiene.
+        self.bash = shutil.which("bash")
         self.gate = PermissionGate(
-            self.plan.policy, request.approver, self.journal, explain=self._explain
+            self.plan.policy,
+            request.approver,
+            self.journal,
+            explain=self._explain,
+            runs_in_bash=self.bash is not None,
         )
         self.result: JobResult | None = None
         self._client: ClaudeSDKClient | None = None
@@ -785,6 +804,7 @@ class Job:
                     mcp_servers=public,
                     extra_args=extra_args,
                     stderr=stderr_tail.append,
+                    bash=self.bash,
                 )
                 async with ClaudeSDKClient(options=options) as client:
                     self._client = client
@@ -847,7 +867,7 @@ class Job:
                         events.append(TextBlock(block.text, streamed=state.streamed))
                 elif isinstance(block, ToolUseBlock):
                     action = describe_action(block.name, block.input)
-                    level = plan.policy.classify(block.name, block.input).level
+                    level = self.gate.deciding.classify(block.name, block.input).level
                     self.journal(
                         "tool_use",
                         {

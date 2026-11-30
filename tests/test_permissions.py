@@ -2214,6 +2214,52 @@ def test_a_variable_already_in_the_environment_is_not_redefined(
     assert bash(policy, "for n in 1 2; do gh pr view $n; done") is ASK
 
 
+def test_what_will_run_in_bash_is_read_the_way_bash_reads_it(
+    policy: Policy, dirs: dict[str, Path]
+) -> None:
+    """Para zsh, `$B:src/main` es `B` con un trozo cambiado y `$F[1]`, su primera letra."""
+    repo = dirs["repo"]
+    in_bash = replace(policy, bash=True)
+    for command in (
+        f"R={repo}; B=origin/rama; git -C $R show $B:src/app.py | sed -n '1,5p'",
+        f'R={repo}; B=origin/rama; git -C "$R" show "$B:README.md"',
+        "n=12; echo $n:t $n:h",
+    ):
+        assert bash(policy, command) is ASK, command  # sin saber el shell, no se da por leído
+        assert bash(in_bash, command) is FREE, command
+    # Con el valor puesto, lo que no se hace sigue sin hacerse.
+    secret = dirs["home"] / ".ssh"
+    assert bash(in_bash, f"d={secret}; cat $d/id_ed25519") is NEVER
+    assert bash(in_bash, "b=main; git push origin $b:main") is NEVER
+    # En bash, `$F[st]*` es el valor seguido de un comodín: puede acabar en `/etc/hosts`.
+    assert bash(in_bash, "F=/etc/hos; cat $F[st]*") is ASK
+    assert bash(in_bash, f"F={repo}/READ; cat $F[A-Z]*") is FREE  # dentro de lo que se lee
+    # Y lo que bash todavía va a expandir sigue sin darse por sabido.
+    assert bash(in_bash, "n=12; echo ${n:-x} $((n+1))") is ASK
+
+
+async def test_the_gate_reads_like_bash_only_what_it_will_run_in_bash(
+    policy: Policy, dirs: dict[str, Path]
+) -> None:
+    command = {"command": f"R={dirs['repo']}; B=origin/rama; git -C $R show $B:src/app.py"}
+    asked: list[str] = []
+
+    async def approver(request: ApprovalRequest) -> ApprovalResponse:
+        asked.append(request.action)
+        return ApprovalResponse(False)
+
+    unsure = PermissionGate(policy, approver)
+    assert not (await unsure.resolve("Bash", command)).allowed and len(asked) == 1
+    sure = PermissionGate(policy, approver, runs_in_bash=True)
+    assert (await sure.resolve("Bash", command)).allowed and len(asked) == 1
+    assert sure.deciding.bash and not sure.policy.bash
+    # Lo que se mira antes de todo, también para lo que el motor ejecuta en su shell, no
+    # da por sabido cuál es: ahí solo se frena lo que no se hace nunca.
+    assert sure.blocked("Bash", command) is None
+    hidden = {"command": f"d={dirs['home']}/.ssh; cat $d/id_ed25519"}
+    assert sure.blocked("Bash", hidden) is not None
+
+
 # ------------------------------------------------------------- escrituras libres
 
 

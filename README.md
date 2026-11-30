@@ -142,6 +142,16 @@ Detalles que sostienen la regla:
 - Un comando es libre solo si Kage lo lee igual que el shell que lo va a ejecutar. El
   analizador se contrasta en las pruebas con `bash` y `zsh` de verdad, y lo que cada uno
   lee a su manera (`>!`, un retorno de carro) no se adivina: pide aprobación.
+- Los comandos que pasan por Kage corren en bash, aunque el shell de la máquina sea otro.
+  El modelo escribe para bash, y el motor usa el shell del usuario: en zsh, `$B:src/main`
+  no es la variable seguida de un texto, es la variable con un trozo cambiado, y el
+  comando falla o hace otra cosa. Kage se lo pasa entero a bash, entre comillas, así que
+  lo que se lee es lo que corre.
+- `awk` es libre cuando su programa solo lee, y Kage lo lee como lo lee awk: el `|` de un
+  patrón (`/a|b/`), el `>` de una comparación (`NR > 5`) o lo que haya dentro de una cadena
+  no son una tubería ni una redirección. `print … > archivo`, `system()`, `getline` y
+  compañía siguen pidiendo aprobación, y también lo que gawk, mawk y el awk de BSD leen
+  distinto. Se contrasta en las pruebas con el awk de la máquina.
 - Piden aprobación, aunque parezcan lecturas: `xargs` (sus argumentos llegan por la entrada
   y no se ven), definir una variable de entorno (`PATH=…; git status` ya no corre el `git`
   de siempre), un `cd` que puede no ejecutarse (`algo && cd carpeta; …`) y las opciones con

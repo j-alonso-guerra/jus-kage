@@ -152,11 +152,15 @@ def _cut(value: str, operator: str, pattern: str) -> str:
     return value[: max(cuts) if operator == "%" else min(cuts)]
 
 
-def _expansion(command: str, at: int, variables: Mapping[str, str]) -> tuple[str, int] | None:
+def _expansion(
+    command: str, at: int, variables: Mapping[str, str], bash: bool = False
+) -> tuple[str, int] | None:
     """El valor de la variable escrita en `command[at]` (un `$`) y dónde termina su escritura.
 
     None si no es una variable conocida, o si está escrita de una forma que bash y zsh no
-    leen igual: para zsh, `$x[1]` es un trozo de `x` y `$x:t` le aplica un modificador.
+    leen igual: para zsh, `$x[1]` es un trozo de `x` y `$x:t` le aplica un modificador
+    (`$B:src/main` le quita un trozo a `B`). Con `bash`, el comando va a correr en bash
+    seguro, y ahí `$x` es siempre la variable y lo que sigue es texto.
     Tampoco cuando el resultado queda vacío: sin comillas, el shell quitaría la palabra.
     """
     braced = command.startswith("{", at + 1)
@@ -165,7 +169,7 @@ def _expansion(command: str, at: int, variables: Mapping[str, str]) -> tuple[str
         return None
     value, end = variables[name.group()], name.end()
     if not braced:
-        return None if command[end : end + 1] in ("[", ":") else (value, end)
+        return None if not bash and command[end : end + 1] in ("[", ":") else (value, end)
     if command.startswith("}", end):
         return value, end + 1
     cut = _CUT.match(command, end)
@@ -175,7 +179,9 @@ def _expansion(command: str, at: int, variables: Mapping[str, str]) -> tuple[str
     return (value, cut.end()) if value else None
 
 
-def lex(command: str, variables: Mapping[str, str] | None = None) -> list[Token] | None:
+def lex(
+    command: str, variables: Mapping[str, str] | None = None, bash: bool = False
+) -> list[Token] | None:
     """Divide un comando en palabras y operadores, como lo haría el shell.
 
     Devuelve None si el comando no se puede analizar (comillas sin cerrar, etc.) o si
@@ -242,7 +248,9 @@ def lex(command: str, variables: Mapping[str, str] | None = None) -> list[Token]
                     index += 2
                     continue
                 known = (
-                    _expansion(command, index, variables) if inner == "$" and variables else None
+                    _expansion(command, index, variables, bash)
+                    if inner == "$" and variables
+                    else None
                 )
                 if known is not None:
                     buffer.append(known[0])
@@ -284,7 +292,9 @@ def lex(command: str, variables: Mapping[str, str] | None = None) -> list[Token]
                 return None
             tokens.append(Token(operator, op=True))
         else:
-            known = _expansion(command, index, variables) if char == "$" and variables else None
+            known = (
+                _expansion(command, index, variables, bash) if char == "$" and variables else None
+            )
             if known is not None:
                 buffer.append(known[0])
                 # Lo que sale de una variable no es texto escrito tal cual: una cifra que
@@ -326,12 +336,14 @@ class ParsedCommand:
     comments: list[str] = field(default_factory=list)
 
 
-def parse(command: str, variables: Mapping[str, str] | None = None) -> ParsedCommand | None:
+def parse(
+    command: str, variables: Mapping[str, str] | None = None, bash: bool = False
+) -> ParsedCommand | None:
     """Separa un comando compuesto en comandos simples con sus redirecciones.
 
     Con `variables`, cada palabra lleva puesto el valor de las que nombra (ver `lex`).
     """
-    tokens = lex(command, variables)
+    tokens = lex(command, variables, bash)
     if tokens is None:
         return None
     commands: list[SimpleCommand] = []
@@ -1121,6 +1133,9 @@ class Policy:
     # dueños de los repos de GitHub a los que pueden ir: los del perfil y ninguno más.
     free_actions: frozenset[str] = frozenset()
     github_owners: frozenset[str] = frozenset()
+    # Si lo que esta política dé por bueno va a correr en bash seguro. Si no se sabe con
+    # qué shell corre, lo que bash y zsh leen distinto no se da por leído.
+    bash: bool = False
     protected_dirs: tuple[Path, ...] = ()
     protected_branches: tuple[str, ...] = PROTECTED_BRANCHES
     # Carpetas legibles aunque estén bajo una ruta de credenciales del usuario: ahí
@@ -1423,7 +1438,7 @@ class Policy:
             budget -= len(command)
             if budget < 0:
                 return False  # demasiado trabajo para una línea: que la vea una persona
-            again = parse(command, variables)
+            again = parse(command, variables, self.bash)
             if again is None or len(again.commands) != len(commands):
                 return False
             commands = again.commands
@@ -2862,8 +2877,14 @@ class PermissionGate:
         approver: Approver,
         record: Recorder | None = None,
         explain: Explainer | None = None,
+        runs_in_bash: bool = False,
     ) -> None:
         self._policy = policy
+        # Lo que `resolve` da por bueno lo ejecuta quien llama, y puede hacerlo en bash
+        # aunque el shell de la máquina sea otro: ahí se lee como lee bash. `blocked` corre
+        # antes de todo, también para lo que el motor aprueba por su cuenta y ejecuta en
+        # su shell: ahí no se da por sabido cuál es.
+        self._deciding = replace(policy, bash=True) if runs_in_bash else policy
         self._approver = approver
         self._record = record or (lambda event, data: None)
         self._explain = explain
@@ -2871,6 +2892,11 @@ class PermissionGate:
     @property
     def policy(self) -> Policy:
         return self._policy
+
+    @property
+    def deciding(self) -> Policy:
+        """La política con la que se decide lo que se va a ejecutar."""
+        return self._deciding
 
     def blocked(self, tool_name: str, tool_input: Mapping[str, Any]) -> str | None:
         """Mensaje de rechazo si la acción es de nivel nunca; None si puede seguir.
@@ -2890,7 +2916,7 @@ class PermissionGate:
 
     async def resolve(self, tool_name: str, tool_input: Mapping[str, Any]) -> Verdict:
         """Decide una acción que el motor no aprobó por sus reglas."""
-        decision = self._policy.classify(tool_name, tool_input)
+        decision = self._deciding.classify(tool_name, tool_input)
         action = describe_action(tool_name, tool_input)
         if decision.level is Level.NEVER:
             self._record(

@@ -272,7 +272,7 @@ def variable_line(rng: random.Random) -> str:
 
 
 def launched_by_policy(
-    line: str, base: Path, monkeypatch
+    line: str, base: Path, monkeypatch, bash: bool = False
 ) -> tuple[list[list[str]], set[str]] | None:
     """Los comandos que la política clasifica, en orden y con las variables ya puestas, y
     los archivos en los que ve que escriben.
@@ -300,14 +300,14 @@ def launched_by_policy(
 
     with monkeypatch.context() as patch:
         patch.setattr(Policy, "_classify_simple", spy)
-        Policy(workdir=base, read_roots=(base,)).classify("Bash", {"command": line})
+        Policy(workdir=base, read_roots=(base,), bash=bash).classify("Bash", {"command": line})
     names = {words[0] for words in seen}
     return (seen, writes) if understood and names <= set("abcx") else None
 
 
-def differs(shell: str, line: str, base: Path, monkeypatch) -> str:
+def differs(shell: str, line: str, base: Path, monkeypatch, bash: bool = False) -> str:
     """En qué se aparta lo que el shell lanza de lo que la política leyó, o cadena vacía."""
-    read = launched_by_policy(line, base, monkeypatch)
+    read = launched_by_policy(line, base, monkeypatch, bash)
     if read is None:
         return ""
     seen, writes = read
@@ -335,6 +335,21 @@ def test_variables_are_read_with_the_value_the_shell_gives_them(
     understood = [line for line in lines if launched_by_policy(line, tmp_path, monkeypatch)]
     assert len(understood) > 80  # si casi nada se entiende, el contraste no prueba nada
     problems = [p for line in lines if (p := differs(shell, line, tmp_path, monkeypatch))]
+    assert not problems, "\n".join(problems[:20])
+
+
+@pytest.mark.skipif("bash" not in SHELLS, reason="no hay bash con que contrastar")
+def test_what_runs_in_bash_is_read_like_bash_reads_it(tmp_path, monkeypatch) -> None:
+    """Cuando el comando va a correr en bash seguro, `$v:t` y compañía se leen como bash."""
+    for name in NAMES + ["q", "r", "n", "G"]:
+        monkeypatch.delenv(name, raising=False)
+    rng = random.Random(20261201)
+    lines = VARIABLE_LINES + [variable_line(rng) for _ in range(400)]
+    lines += ["v=a.b; a $v:t $v:h $v:r $v:s/a/b/", "for v in o/r:1; do a $v:x ${v}:y; done"]
+    either = [line for line in lines if launched_by_policy(line, tmp_path, monkeypatch)]
+    in_bash = [line for line in lines if launched_by_policy(line, tmp_path, monkeypatch, True)]
+    assert len(in_bash) > len(either) > 80  # leer como bash entiende más líneas
+    problems = [p for line in lines if (p := differs("bash", line, tmp_path, monkeypatch, True))]
     assert not problems, "\n".join(problems[:20])
 
 

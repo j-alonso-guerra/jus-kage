@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -492,6 +494,48 @@ def test_approved_commands_start_in_the_work_folder() -> None:
     write = {"file_path": "/x/y", "content": "z"}
     assert agent._pinned("Write", write, workdir) is write
     assert agent._pinned("Bash", {"command": None}, workdir) == {"command": None}
+
+
+def test_approved_commands_run_in_bash_whatever_the_engine_shell(tmp_path) -> None:
+    """El modelo escribe para bash y el motor usa el shell del usuario, que puede ser zsh."""
+    pinned = agent._pinned("Bash", {"command": "echo 'a b'"}, Path("/w"), "/opt/mi bash/bash")
+    assert pinned["command"] == (
+        "builtin cd -- /w || exit 97\n"
+        "BASH_ENV= '/opt/mi bash/bash' --noprofile --norc -c 'echo '\"'\"'a b'\"'\"''"
+    )
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("no hay bash en esta máquina")
+    workdir = tmp_path / "carpeta de trabajo"
+    workdir.mkdir()
+    (workdir / "nota.txt").write_text("uno\ndos\n")
+    commands = [
+        "B=origin/rama; echo $B:src/main/app.kt $B[1] ${B}:x",  # zsh le cambiaría un trozo a B
+        "echo 'comillas '\\'' simples' \"dobles $HOME_NO_EXISTE\" $'ansi\\tc'",
+        'for n in 1 2; do echo "vuelta $n"; done | sort -r',
+        "cat <<'FIN'\nun here-doc con $signos y `acentos`\nFIN",
+        "echo a\\ b; echo 'varias\nlíneas'; pwd | sed 's/.*\\///'",
+        "wc -l < nota.txt; false || echo sigue; exit 7",
+        "echo =ls ~+ !x %1 {a,b} *.txt",
+    ]
+    outer_shells = [[bash, "--noprofile", "--norc", "-c"]]
+    if zsh := shutil.which("zsh"):
+        outer_shells.append([zsh, "-f", "-c"])
+
+    def run(argv: list[str], cwd: Path) -> tuple[int, str]:
+        done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=20)
+        return done.returncode, done.stdout
+
+    for command in commands:
+        expected = run([bash, "--noprofile", "--norc", "-c", command], workdir)
+        wrapped = agent._pinned("Bash", {"command": command}, workdir, bash)["command"]
+        for outer in outer_shells:
+            # Desde otra carpeta: el comando tiene que llegar solo a la de trabajo.
+            assert run([*outer, wrapped], tmp_path) == expected, (outer[0], command)
+    # Y sin el envoltorio, zsh lee otra cosa: por eso existe.
+    if len(outer_shells) > 1:
+        raw = run([*outer_shells[1], "B=origin/rama; echo $B:src/main"], workdir)
+        assert raw != run([bash, "-c", "B=origin/rama; echo $B:src/main"], workdir)
 
 
 def test_engine_env_keeps_git_quiet_and_each_command_at_home(acme) -> None:
