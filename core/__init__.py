@@ -5,4 +5,4 @@ empresa llega por el perfil cargado (`core.profile`). Solo `core.agent` importa 
 Agent SDK; el resto del código habla con el agente a través de `core.agent.run`.
 """
 
-__version__ = "0.14.0"
+__version__ = "0.15.0"

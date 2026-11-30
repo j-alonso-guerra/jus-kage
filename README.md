@@ -147,6 +147,10 @@ Detalles que sostienen la regla:
   no es la variable seguida de un texto, es la variable con un trozo cambiado, y el
   comando falla o hace otra cosa. Kage se lo pasa entero a bash, entre comillas, así que
   lo que se lee es lo que corre.
+- `sed` es libre cuando su guion solo filtra o cambia el texto que imprime: `p`, `d`, `q`,
+  `=` y `s` (`sed 's#/ruta/##'`). Un `s` con `w` o `e`, `-i`, y las órdenes que escriben,
+  leen otros archivos o ejecutan siguen pidiendo aprobación. Se contrasta en las pruebas
+  con el sed de la máquina.
 - `awk` es libre cuando su programa solo lee, y Kage lo lee como lo lee awk: el `|` de un
   patrón (`/a|b/`), el `>` de una comparación (`NR > 5`) o lo que haya dentro de una cadena
   no son una tubería ni una redirección. `print … > archivo`, `system()`, `getline` y

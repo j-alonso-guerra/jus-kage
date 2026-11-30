@@ -835,7 +835,124 @@ _REMOTE_NAME = re.compile(r"[A-Za-z0-9][\w.-]*")
 _BRANCH_NAME = re.compile(r"(?!-)[\w./-]+")
 # Lo que sube un `git push`: una rama, o `origen:destino`. Sin comodines ni `+`.
 _REFSPEC = re.compile(r"[\w./-]+(:[\w./-]+)?")
-_SED_PRINT = re.compile(r"^(\d+|\$|/[^/]*/)(,(\d+|\$|\+\d+|/[^/]*/))?[pq=]$")
+# Separadores con los que se escribe un `s` de sed. Se admiten pocos a propósito: con una
+# letra, un espacio o un corchete de separador, leerlo bien ya no es evidente.
+_SED_DELIMITERS = frozenset("/#|,:@!%_+=~")
+_SED_FLAGS = frozenset("gpiI0123456789")
+
+
+def _sed_pattern(script: str, at: int, delimiter: str) -> int | None:
+    """Dónde acaba el patrón que empieza en `at`: la posición de su separador de cierre.
+
+    Dentro de unos corchetes el separador es un carácter más, y ahí no todos los sed cortan
+    igual: si aparece, o si hay una barra invertida o un salto de línea, no se da por leído.
+    """
+    index = at
+    while index < len(script):
+        char = script[index]
+        if char == "\n":
+            return None
+        if char == "\\":
+            if script[index + 1 : index + 2] in ("", "\n"):
+                return None
+            index += 2
+        elif char == delimiter:
+            return index
+        elif char == "[":
+            index += 1
+            if script[index : index + 1] == "^":
+                index += 1
+            if script[index : index + 1] == "]":
+                index += 1
+            while script[index : index + 1] != "]":
+                inner = script[index : index + 1]
+                if inner in ("", "\n", "\\", delimiter):
+                    return None
+                if inner == "[" and script[index + 1 : index + 2] in (":", ".", "="):
+                    close = script.find(script[index + 1] + "]", index + 2)
+                    if close < 0:
+                        return None
+                    index = close + 2
+                else:
+                    index += 1
+            index += 1
+        else:
+            index += 1
+    return None
+
+
+def _sed_address(script: str, at: int, second: bool = False) -> int | None:
+    """Dónde acaba una dirección de sed (`12`, `$`, `/patrón/`, y `+3` tras la coma)."""
+    if script[at : at + 1] == "/":
+        end = _sed_pattern(script, at + 1, "/")
+        return None if end is None else end + 1
+    if script[at : at + 1] == "$":
+        return at + 1
+    start = at + 1 if second and script[at : at + 1] == "+" else at
+    end = start
+    while script[end : end + 1].isdigit() and script[end : end + 1].isascii():
+        end += 1
+    return end if end > start else (None if start > at else at)
+
+
+def _sed_only_prints(script: str) -> bool:
+    """Si un guion de sed solo filtra y cambia el texto que imprime.
+
+    Entiende `p`, `d`, `q`, `=` y `s`, con dirección delante o sin ella. Un `s` no puede
+    llevar `w` (escribe un archivo) ni `e` (ejecuta lo que sale). Todo lo demás (`w`, `r`,
+    `e`, llaves, `a`, `i`, `c`, `y`…) no se da por leído: decide quien lo llama.
+    """
+    index, seen = 0, False
+    while True:
+        while script[index : index + 1] in (" ", "\t", ";", "\n") and index < len(script):
+            index += 1
+        if index >= len(script):
+            return seen
+        end = _sed_address(script, index)
+        if end is None:
+            return False
+        if end > index and script[end : end + 1] == ",":
+            close = _sed_address(script, end + 1, second=True)
+            if close is None or close == end + 1:
+                return False
+            end = close
+        index = end
+        while script[index : index + 1] == " ":
+            index += 1
+        if script[index : index + 1] == "!":
+            index += 1
+            while script[index : index + 1] == " ":
+                index += 1
+        command = script[index : index + 1]
+        index += 1
+        if command == "s":
+            delimiter = script[index : index + 1]
+            if delimiter not in _SED_DELIMITERS:
+                return False
+            middle = _sed_pattern(script, index + 1, delimiter)
+            if middle is None:
+                return False
+            index = middle + 1
+            while script[index : index + 1] != delimiter:  # el reemplazo: aquí no hay corchetes
+                if script[index : index + 1] in ("", "\n"):
+                    return False
+                if script[index] == "\\":
+                    if script[index + 1 : index + 2] in ("", "\n"):
+                        return False
+                    index += 1
+                index += 1
+            index += 1
+            while script[index : index + 1] in _SED_FLAGS and index < len(script):
+                index += 1
+        elif command not in ("p", "d", "q", "="):
+            return False
+        while script[index : index + 1] == " ":
+            index += 1
+        if script[index : index + 1] not in ("", ";", "\n"):
+            return False
+        seen = True
+
+
 # Con `ARGV` un programa de awk elige qué archivos lee; con `@` carga código o llama a
 # una función por su nombre.
 _AWK_UNSAFE = re.compile(
@@ -1831,7 +1948,7 @@ class Policy:
         return decision
 
     def _classify_sed(self, rest: Sequence[Token], base: Path) -> Decision:
-        """`sed` es libre solo cuando imprime líneas: `sed -n '10,20p' archivo`."""
+        """`sed` es libre cuando solo filtra o cambia lo que imprime: `sed 's#/ruta/##' f`."""
         scripts: list[str] = []
         files: list[Token] = []
         index = 0
@@ -1849,9 +1966,8 @@ class Policy:
             else:
                 files.append(rest[index])
             index += 1
-        pieces = [piece.strip() for script in scripts for piece in script.split(";")]
-        if not scripts or not all(_SED_PRINT.match(piece) for piece in pieces if piece):
-            return _ask("sed con un guion que no solo imprime")
+        if not scripts or not all(_sed_only_prints(script) for script in scripts):
+            return _ask("sed con un guion que puede escribir, ejecutar o leer otros archivos")
         return self._classify_reader(files, base)
 
     def _classify_awk(self, rest: Sequence[Token], base: Path) -> Decision:
