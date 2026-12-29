@@ -119,6 +119,10 @@ kage disparar prs-asignados            # correr un disparador ahora
 kage servicio [instalar|quitar]        # dejar `kage slack` corriendo como servicio
 ```
 
+El chat se abre con el logo de Kage en píxeles y pone `影 Kage · <perfil>` como título de la
+pestaña; al salir vuelve el que había. Con `NO_COLOR`, o si la ventana es muy angosta, en vez
+del logo sale una línea con los mismos datos.
+
 Dentro del chat:
 
 - `/modelo <nombre>` cambia el modelo y `salir` termina.
@@ -750,6 +754,7 @@ kage/
 ├─ skills/                revisar-pr, crear-tarea, resumen-diario y tarea-a-pr
 ├─ interfaces/
 │  ├─ cli.py              la CLI
+│  ├─ logo.py             el logo en píxeles con el que se abre el chat
 │  ├─ slack_app.py        la app de Slack: Bolt en Socket Mode
 │  ├─ triggers.py         los disparadores y su planificador
 │  └─ service.py          el servicio: unidad de systemd o agente de launchd

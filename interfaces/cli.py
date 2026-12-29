@@ -30,9 +30,10 @@ import contextlib
 import datetime as dt
 import logging
 import os
+import shutil
 import signal
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import TextIO
 
@@ -75,7 +76,7 @@ from core.updates import (
     refresh_in_background,
     repo_state,
 )
-from interfaces import service
+from interfaces import logo, service
 from interfaces.triggers import NAMES as TRIGGER_NAMES
 from interfaces.triggers import Deliver, Delivery, TriggerError, Triggers
 
@@ -145,6 +146,20 @@ class Renderer:
     def info(self, text: str) -> None:
         self._break_line()
         print(self.style.dim(text), file=self.out, flush=True)
+
+    def banner(self, name: str, *details: str) -> None:
+        """Abre el chat con el logo y los datos al lado; sin color o sin sitio, solo los datos."""
+        needed = logo.WIDTH + 2 + max(len(text) for text in (name, *details))
+        if not self.style.enabled or shutil.get_terminal_size().columns < needed:
+            self.info(" · ".join((name, *details)))
+            return
+        self._break_line()
+        rows = logo.render(logo.has_truecolor())
+        texts = [self.style.bold(name), *(self.style.dim(text) for text in details)]
+        above = (len(rows) - len(texts)) // 2
+        beside = dict(enumerate(texts, start=above))
+        lines = [f"{row}  {beside.get(number, '')}".rstrip() for number, row in enumerate(rows)]
+        print("", *lines, "", sep="\n", file=self.out, flush=True)
 
     def warn(self, text: str) -> None:
         self._break_line()
@@ -397,6 +412,21 @@ def _run_once(ctx: _Context, prompt: str, session_key: str, model: str | None) -
     return 130 if result.status == "interrupted" else 1
 
 
+@contextlib.contextmanager
+def _tab_title(out: TextIO, title: str) -> Iterator[None]:
+    """Pone el título de la pestaña mientras dura el chat y al salir devuelve el que había."""
+    if not out.isatty():
+        yield
+        return
+    out.write(f"\033[22;0t\033]0;{title}\007")
+    out.flush()
+    try:
+        yield
+    finally:
+        out.write("\033[23;0t")
+        out.flush()
+
+
 def _chat(ctx: _Context, session_key: str, resumed: bool, model: str | None) -> int:
     with contextlib.suppress(ImportError):
         import readline  # noqa: F401 - da edición de línea e historial a input()
@@ -404,8 +434,13 @@ def _chat(ctx: _Context, session_key: str, resumed: bool, model: str | None) -> 
     renderer = ctx.renderer
     state = "retomada" if resumed else "nueva"
     current = model or ctx.profile.config.model
+    renderer.banner(
+        "Kage",
+        f"perfil {ctx.profile.name}",
+        f"modelo {current}",
+        f"sesión {session_key} ({state})",
+    )
     renderer.info(
-        f"Kage · perfil {ctx.profile.name} · modelo {current} · sesión {session_key} ({state})\n"
         "`salir` termina · `/modelo <nombre>` cambia de modelo · Ctrl-C interrumpe un trabajo"
     )
     jobs = 0
@@ -802,7 +837,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run_once(ctx, prompt, key, args.modelo)
         key, resumed = _session_key(args, ctx.sessions, "chat")
         _remind(ctx, interactive=True)
-        return _chat(ctx, key, resumed, args.modelo)
+        with _tab_title(sys.stdout, f"影 Kage · {profile.name}"):
+            return _chat(ctx, key, resumed, args.modelo)
     except (ConfigError, ProfileError, SkillError, SessionError) as error:
         print(renderer.style.error(f"kage: {error}"), file=sys.stderr)
         return 2

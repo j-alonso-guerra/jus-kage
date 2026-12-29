@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import re
 
 import pytest
 
@@ -12,7 +13,7 @@ from core.events import JobResult, Notice, TextBlock, TextDelta, ToolCall, ToolO
 from core.journal import Journal
 from core.permissions import ApprovalRequest
 from core.sessions import SessionStore
-from interfaces import cli
+from interfaces import cli, logo
 
 from . import fakes
 
@@ -140,6 +141,55 @@ def test_chat_ends_on_eof(home, monkeypatch, capsys, terminal) -> None:
     monkeypatch.setattr("builtins.input", closed)
     assert cli.main([]) == 0
     assert "Sesión guardada" not in capsys.readouterr().out
+
+
+def _visible(text: str) -> str:
+    return re.sub(r"\033\[[\d;]*m", "", text)
+
+
+@pytest.mark.parametrize("truecolor", [True, False])
+def test_every_logo_row_has_the_same_width(truecolor) -> None:
+    rows = [_visible(row) for row in logo.render(truecolor)]
+    assert {len(row) for row in rows} == {logo.WIDTH}
+    assert set("".join(rows)) <= set(" ▀▄█")
+
+
+def test_banner_puts_the_data_beside_the_logo(monkeypatch) -> None:
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    monkeypatch.setenv("COLUMNS", "80")
+    out = Terminal()
+    cli.Renderer(out, io.StringIO()).banner("Kage", "perfil acme", "modelo opus")
+    first, *lines, last = _visible(out.getvalue()).splitlines()
+    assert first == last == "" and len(lines) == len(logo.render(True))
+    beside = [line[logo.WIDTH + 2 :] for line in lines]
+    assert [text for text in beside if text] == ["Kage", "perfil acme", "modelo opus"]
+    assert "38;2;" in out.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("out", "columns", "no_color"),
+    [(io.StringIO, "80", ""), (Terminal, "20", ""), (Terminal, "80", "1")],
+    ids=["sin terminal", "angosta", "NO_COLOR"],
+)
+def test_banner_without_room_or_color_is_one_line(monkeypatch, out, columns, no_color) -> None:
+    monkeypatch.setenv("COLUMNS", columns)
+    monkeypatch.setenv("NO_COLOR", no_color)
+    stream = out()
+    cli.Renderer(stream, io.StringIO()).banner("Kage", "perfil acme", "modelo opus")
+    assert _visible(stream.getvalue()) == "Kage · perfil acme · modelo opus\n"
+
+
+def test_tab_title_lasts_as_long_as_the_chat() -> None:
+    out = Terminal()
+    with pytest.raises(RuntimeError), cli._tab_title(out, "影 Kage · acme"):
+        assert out.getvalue() == "\033[22;0t\033]0;影 Kage · acme\007"
+        raise RuntimeError
+    assert out.getvalue().endswith("\033[23;0t")
+    piped = io.StringIO()
+    with cli._tab_title(piped, "影 Kage · acme"):
+        pass
+    assert piped.getvalue() == ""
 
 
 def test_piped_order(home, engine, monkeypatch, capsys) -> None:
